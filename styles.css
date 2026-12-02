@@ -293,3 +293,23 @@ details.tabla summary::-webkit-details-marker { display: none; }
 .casilla input { width: 22px; height: 22px; margin: 0; accent-color: var(--acento); flex: none; }
 .casilla b { display: block; color: var(--tinta); font-size: 15px; font-weight: 500; margin-bottom: 2px; }
 .texto-ayuda .ic { vertical-align: -3px; }
+
+/* ---------- Compromisos y saldo ---------- */
+.etq-fila { display: flex; align-items: center; justify-content: space-between; margin: -10px -10px -4px 0; }
+.tapado { letter-spacing: .06em; color: var(--tinta-2); }
+.libre { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 12px; padding: 12px; border-radius: 12px; background: var(--acento-suave); }
+.libre .etq { color: var(--acento); font-weight: 600; font-size: 14px; }
+.libre .nota-libre { font-size: 12px; color: var(--tinta-2); margin-top: 1px; }
+.libre b { font-size: 20px; white-space: nowrap; }
+.libre b.neg { color: var(--peligro); }
+.pendiente { display: flex; align-items: center; gap: 10px; padding: 10px 0; border-top: 1px solid var(--linea); }
+.pendiente:first-of-type { border-top: 0; padding-top: 0; }
+.pend-info { flex: 1; min-width: 0; display: flex; align-items: center; gap: 12px; background: none; border: 0; padding: 0; text-align: left; color: var(--tinta); }
+.pend-info .txt { min-width: 0; }
+.pendiente .t1 { font-size: 15px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pendiente .t2 { font-size: 13px; color: var(--tinta-2); }
+.t2.vencido { color: var(--peligro) !important; }
+.t2.ok { color: var(--texto-ingreso) !important; }
+.t2 .ic, .estado-deuda .ic { vertical-align: -3px; }
+.opcion .monto { font-weight: 600; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.t-grande { font-size: 24px; font-weight: 700; letter-spacing: -.01em; }
