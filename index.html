@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#ffffff">
+  <meta name="color-scheme" content="light">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Mis gastos">
+  <meta name="format-detection" content="telephone=no">
+  <title>Mis gastos</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="apple-touch-icon" href="icons/icono-180.png">
+  <link rel="icon" type="image/png" href="icons/icono-192.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main id="vista" aria-live="polite"></main>
+
+  <button id="btn-nuevo" type="button" data-a="nuevoMov" aria-label="Registrar movimiento"></button>
+
+  <nav id="barra" aria-label="Secciones"></nav>
+
+  <div id="capa" hidden>
+    <div id="hoja" role="dialog" aria-modal="true"></div>
+  </div>
+
+  <div id="aviso" role="status"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
