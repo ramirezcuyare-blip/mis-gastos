@@ -25,6 +25,11 @@ const IC = {
   escudo: '<path d="M12 3 4 6v6c0 4.5 3.4 8 8 9 4.6-1 8-4.5 8-9V6l-8-3z"/><path d="m9 12 2 2 4-4"/>',
   compartir: '<path d="M12 3v12M8 7l4-4 4 4"/><path d="M6 11H5a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-8a1 1 0 0 0-1-1h-1"/>',
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>',
+  lapiz: '<path d="M4 20h4L19 9l-4-4L4 16v4z"/><path d="m13.5 6.5 4 4"/>',
+  recibo: '<path d="M6 3h12v18l-3-2-3 2-3-2-3 2V3z"/><path d="M9 8h6M9 12h6M9 16h3"/>',
+  arribaC: '<path d="m18 15-6-6-6 6"/>',
+  abajoC: '<path d="m6 9 6 6 6-6"/>',
+  meta: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.3"/>',
   // Categorías
   comida: '<path d="M6 3v7a2 2 0 0 0 4 0V3M8 10v11"/><path d="M17 21V3c-2 1.5-3 4-3 7v3h3"/>',
   mercado: '<circle cx="9" cy="20" r="1.3"/><circle cx="18" cy="20" r="1.3"/><path d="M2 3h3l2.6 12.2a1 1 0 0 0 1 .8h9.6a1 1 0 0 0 1-.8L21 7H6"/>',
@@ -116,14 +121,15 @@ const DB = {
   bd: null,
   abrir() {
     return new Promise((ok, mal) => {
-      const r = indexedDB.open('mis-gastos', 1);
+      const r = indexedDB.open('mis-gastos', 2);
       r.onupgradeneeded = () => {
         const b = r.result;
         if (!b.objectStoreNames.contains('movimientos')) b.createObjectStore('movimientos', { keyPath: 'id' });
         if (!b.objectStoreNames.contains('categorias')) b.createObjectStore('categorias', { keyPath: 'id' });
         if (!b.objectStoreNames.contains('ajustes')) b.createObjectStore('ajustes', { keyPath: 'clave' });
+        if (!b.objectStoreNames.contains('deudas')) b.createObjectStore('deudas', { keyPath: 'id' });
       };
-      r.onsuccess = () => { this.bd = r.result; ok(); };
+      r.onsuccess = () => { this.bd = r.result; this.bd.onversionchange = () => this.bd.close(); ok(); };
       r.onerror = () => mal(r.error);
     });
   },
@@ -149,12 +155,13 @@ const DB = {
   quitar(almacen, id) {
     return this._escribir([almacen], t => t.objectStore(almacen).delete(id));
   },
-  reemplazarTodo(categorias, movimientos) {
-    return this._escribir(['categorias', 'movimientos'], t => {
-      const c = t.objectStore('categorias'), m = t.objectStore('movimientos');
-      c.clear(); m.clear();
+  reemplazarTodo(categorias, movimientos, deudas) {
+    return this._escribir(['categorias', 'movimientos', 'deudas'], t => {
+      const c = t.objectStore('categorias'), m = t.objectStore('movimientos'), d = t.objectStore('deudas');
+      c.clear(); m.clear(); d.clear();
       categorias.forEach(o => c.put(o));
       movimientos.forEach(o => m.put(o));
+      deudas.forEach(o => d.put(o));
     });
   },
 };
@@ -188,6 +195,9 @@ const S = {
   limite: 150,
   est: { modo: 'mes', mes: hoyISO().slice(0, 7), anio: new Date().getFullYear(), cat: 'gasto' },
   ajTipo: 'gasto',
+  ordenando: false,
+  deudas: [],
+  hayVersion: false,
 };
 
 const SIN_CAT = { id: '', nombre: 'Sin categoría', icono: 'otros', color: '#8a8a8a', tipo: 'gasto', presupuesto: 0 };
@@ -233,10 +243,47 @@ function vacio(titulo, texto, icono = 'lista') {
 const mesMaximo = () => { const h = hoyISO().slice(0, 7); const u = S.movs[0]?.fecha.slice(0, 7) || h; return u > h ? u : h; };
 
 function pintarBarra() {
-  const tabs = [['inicio', 'inicio', 'Inicio'], ['movimientos', 'lista', 'Movimientos'], ['estadisticas', 'grafica', 'Estadísticas'], ['ajustes', 'ajustes', 'Ajustes']];
+  const tabs = [['inicio', 'inicio', 'Inicio'], ['movimientos', 'lista', 'Movimientos'], ['estadisticas', 'grafica', 'Estadísticas'], ['deudas', 'recibo', 'Deudas'], ['ajustes', 'ajustes', 'Ajustes']];
   $('#barra').innerHTML = tabs.map(([v, i, t]) =>
     `<button type="button" data-a="ir" data-v="${v}" class="${S.vista === v ? 'on' : ''}" ${S.vista === v ? 'aria-current="page"' : ''}>${ic(i)}<span>${t}</span></button>`).join('');
   $('#btn-nuevo').innerHTML = ic('mas');
+}
+
+function filaPpto(c, g, ppto, extra = '', accion = '', catId = '') {
+  const p = g / ppto;
+  const clase = p >= 1 ? 'pasado' : p >= 0.8 ? 'medio' : '';
+  const estado = p > 1 ? `${ic('alerta', 'p')} Te pasaste por ${pesos(g - ppto)}`
+    : p === 1 ? 'Llegaste al límite' : `Quedan ${pesos(ppto - g)}${extra}`;
+  const abrir = accion ? `data-a="${accion}"` : catId ? `data-a="editarCat" data-id="${catId}"` : '';
+  return `<button class="ppto" type="button" ${abrir}>
+    <div class="fila">${burbuja(c)}<span class="nom">${esc(c.nombre)}</span><span class="cnt">${pesos(g)} de ${pesos(ppto)}</span></div>
+    <div class="pista" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(Math.min(p, 1) * 100)}"><span class="${clase}" style="width:${Math.min(p, 1) * 100}%"></span></div>
+    <div class="estado ${p > 1 ? 'pasado' : ''}">${estado}</div>
+  </button>`;
+}
+
+function abrirPptoGeneral() {
+  const actual = S.aj.presupuestoGeneral || 0;
+  const sumaCats = catsDe('gasto').reduce((s, c) => s + (c.presupuesto || 0), 0);
+  abrirHoja(`<div class="agarre"></div>
+    <div class="hoja-cab"><h2>Presupuesto general</h2>
+      <button class="btn-icono" type="button" data-a="cerrar" aria-label="Cerrar">${ic('cerrar')}</button></div>
+    <div class="hoja-cuerpo">
+      <p class="texto-ayuda" style="margin:0">Lo máximo que quieres gastar cada mes, sumando todas las categorías.${sumaCats ? ` Tus presupuestos por categoría suman ${pesos(sumaCats)}.` : ''}</p>
+      <input id="pg-monto" class="entrada monto" type="text" inputmode="numeric" autocomplete="off" placeholder="$0" aria-label="Presupuesto mensual" data-in="monto" value="${actual ? '$' + miles(actual) : ''}">
+      <div class="error" id="f-error"></div>
+      <div class="acciones">
+        ${actual ? `<button class="btn peligro" type="button" data-a="pgQuitar">${ic('basura', 'p')} Quitar</button>` : ''}
+        <button class="btn prim" type="button" data-a="pgGuardar">${ic('check', 'p')} Guardar</button>
+      </div>
+    </div>`);
+  $('#pg-monto').focus();
+}
+async function guardarPptoGeneral(valor) {
+  await guardarAjuste('presupuestoGeneral', valor);
+  cerrarHoja();
+  render();
+  aviso(valor ? 'Presupuesto guardado' : 'Presupuesto quitado');
 }
 
 /* ================= Vista: Inicio ================= */
@@ -269,27 +316,30 @@ function vInicio() {
     <div class="linea-total"><span>Saldo acumulado de todo el historial</span><b>${pesos(total.saldo)}</b></div>
   </section>`;
 
-  // Presupuestos del mes
+  // Presupuestos del mes: general y por categoría
+  const general = S.aj.presupuestoGeneral || 0;
   const conPpto = catsDe('gasto').filter(c => c.presupuesto > 0);
-  if (conPpto.length) {
-    const filas = conPpto.map(c => {
+  if (general || conPpto.length) {
+    let filasHtml = '';
+    if (general) {
+      let extra = '';
+      const hoy = hoyISO();
+      if (S.mes === hoy.slice(0, 7) && general > t.gas) {
+        const restan = diasDelMes(S.mes) - Number(hoy.slice(8)) + 1;
+        extra = ` · unos ${pesos((general - t.gas) / restan)} por día`;
+      }
+      filasHtml += filaPpto({ nombre: 'General', icono: 'meta', color: '#0f766e' }, t.gas, general, extra, 'pptoGeneral');
+    }
+    filasHtml += conPpto.map(c => {
       const g = ms.filter(m => m.tipo === 'gasto' && m.categoriaId === c.id).reduce((s, m) => s + m.monto, 0);
       return { c, g, p: g / c.presupuesto };
-    }).sort((a, b) => b.p - a.p);
-    h += `<section class="tarjeta"><h2>Presupuesto del mes</h2>${filas.map(({ c, g, p }) => {
-      const clase = p >= 1 ? 'pasado' : p >= 0.8 ? 'medio' : '';
-      const estado = p > 1 ? `${ic('alerta', 'p')} Te pasaste por ${pesos(g - c.presupuesto)}`
-        : p === 1 ? 'Llegaste al límite' : `Quedan ${pesos(c.presupuesto - g)}`;
-      return `<div class="ppto">
-        <div class="fila">${burbuja(c)}<span class="nom">${esc(c.nombre)}</span><span class="cnt">${pesos(g)} de ${pesos(c.presupuesto)}</span></div>
-        <div class="pista" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(Math.min(p, 1) * 100)}"><span class="${clase}" style="width:${Math.min(p, 1) * 100}%"></span></div>
-        <div class="estado ${p > 1 ? 'pasado' : ''}">${estado}</div>
-      </div>`;
-    }).join('')}</section>`;
-  } else if (S.movs.length) {
+    }).sort((a, b) => b.p - a.p).map(({ c, g }) => filaPpto(c, g, c.presupuesto, '', '', c.id)).join('');
+    h += `<section class="tarjeta"><h2>Presupuesto del mes ${general ? '' : '<button class="enlace" type="button" data-a="pptoGeneral">Poner uno general</button>'}</h2>${filasHtml}</section>`;
+  } else {
     h += `<section class="tarjeta"><h2>Presupuesto del mes</h2>
-      <p class="texto-ayuda">Ponle un límite mensual a tus categorías (por ejemplo, Comida) y aquí verás cuánto te queda.</p>
-      <button class="btn sec chico" type="button" data-a="ir" data-v="ajustes">Definir presupuestos</button></section>`;
+      <p class="texto-ayuda">Define cuánto quieres gastar como máximo en el mes y aquí verás cuánto te queda.</p>
+      <button class="btn prim ancho" type="button" data-a="pptoGeneral">${ic('meta', 'p')} Definir presupuesto general</button>
+      <button class="enlace" type="button" data-a="ir" data-v="ajustes" style="display:block;margin:8px auto 0">O ponle un límite a cada categoría en Ajustes</button></section>`;
   }
 
   // Movimientos del mes
@@ -617,19 +667,248 @@ function vEstadisticas() {
   return h;
 }
 
+/* ================= Vista: Deudas ================= */
+const pagadoDe = d => (d.aportes || []).reduce((s, a) => s + a.monto, 0);
+const pendienteDe = d => Math.max(0, d.monto - pagadoDe(d));
+const ultimaFechaDe = d => (d.aportes || []).reduce((f, a) => (a.fecha > f ? a.fecha : f), d.fecha);
+
+function filaDeuda(d) {
+  const pag = pagadoDe(d), pend = pendienteDe(d), p = d.monto ? Math.min(1, pag / d.monto) : 1;
+  const n = (d.aportes || []).length;
+  return `<button class="ppto" type="button" data-a="verDeuda" data-id="${d.id}">
+    <div class="fila"><span class="burbuja" style="background:${pend ? '#64748b' : '#e8f5ea'};color:${pend ? '#fff' : 'var(--texto-ingreso)'}">${ic(pend ? 'recibo' : 'check')}</span>
+      <span class="nom">${esc(d.nombre)}</span><span class="cnt" style="color:var(--tinta);font-weight:600;font-size:15px">${pend ? pesos(pend) : 'Pagada'}</span></div>
+    <div class="pista"><span style="width:${p * 100}%"></span></div>
+    <div class="estado">${pend ? `Pagado ${pesos(pag)} de ${pesos(d.monto)}` : `Pagaste ${pesos(d.monto)}`}${n ? ' · ' + n + (n === 1 ? ' aporte' : ' aportes') : ''}</div>
+  </button>`;
+}
+
+function vDeudas() {
+  const activas = S.deudas.filter(d => pendienteDe(d) > 0).sort((a, b) => pendienteDe(b) - pendienteDe(a));
+  const pagadas = S.deudas.filter(d => pendienteDe(d) <= 0).sort((a, b) => ultimaFechaDe(b).localeCompare(ultimaFechaDe(a)));
+  let h = `<header class="cabecera"><div><h1>Deudas</h1><div class="sub">Lo que debes y lo que has abonado</div></div></header>`;
+  if (!S.deudas.length) {
+    return h + `<div class="tarjeta">${vacio('No tienes deudas registradas', 'Agrega lo que debes y, cada vez que abones, registra el aporte. Así sabrás siempre cuánto te falta.', 'recibo')}
+      <button class="btn prim ancho" type="button" data-a="nuevaDeuda">${ic('mas', 'p')} Nueva deuda</button></div>`;
+  }
+  const debe = activas.reduce((s, d) => s + pendienteDe(d), 0);
+  const original = activas.reduce((s, d) => s + d.monto, 0);
+  const pagado = activas.reduce((s, d) => s + pagadoDe(d), 0);
+  const mesActual = hoyISO().slice(0, 7);
+  const abonadoMes = S.deudas.reduce((s, d) => s + (d.aportes || []).filter(a => !a.inicial && a.fecha.startsWith(mesActual)).reduce((x, a) => x + a.monto, 0), 0);
+  h += `<section class="tarjeta saldo"><div class="etq">Debes en total</div><div class="cifra">${pesos(debe)}</div>
+    ${original ? `<div class="pista" style="margin:0 0 6px"><span style="width:${(pagado / original) * 100}%"></span></div>
+      <div class="estado-deuda">Has pagado ${pesos(pagado)} de ${pesos(original)} (${Math.round((pagado / original) * 100)} %)</div>`
+      : `<div class="estado-deuda">${ic('check', 'p')} Estás al día: no debes nada.</div>`}
+    <div class="linea-total"><span>Abonado en ${MESES[Number(mesActual.slice(5)) - 1]}</span><b>${pesos(abonadoMes)}</b></div>
+  </section>
+  <button class="btn prim ancho" type="button" data-a="nuevaDeuda" style="margin-bottom:14px">${ic('mas', 'p')} Nueva deuda</button>`;
+  if (activas.length) h += `<section class="tarjeta"><h2>Pendientes <span class="nota">${activas.length}</span></h2>${activas.map(filaDeuda).join('')}</section>`;
+  if (pagadas.length) h += `<section class="tarjeta"><h2>Pagadas <span class="nota">${pagadas.length}</span></h2>${pagadas.map(filaDeuda).join('')}</section>`;
+  return h;
+}
+
+function abrirDeuda(id) {
+  const d = S.deudas.find(x => x.id === id);
+  if (!d) { cerrarHoja(); return; }
+  const pag = pagadoDe(d), pend = pendienteDe(d), p = d.monto ? Math.min(1, pag / d.monto) : 1;
+  const aportes = (d.aportes || []).slice().sort((a, b) => b.fecha.localeCompare(a.fecha) || (b.creado || 0) - (a.creado || 0));
+  abrirHoja(`<div class="agarre"></div>
+    <div class="hoja-cab"><h2>${esc(d.nombre)}</h2>
+      <button class="btn-icono" type="button" data-a="cerrar" aria-label="Cerrar">${ic('cerrar')}</button></div>
+    <div class="hoja-cuerpo">
+      <div class="saldo">
+        <div class="etq">${pend ? 'Te falta pagar' : 'Deuda pagada'}</div>
+        <div class="cifra" style="margin-bottom:8px">${pesos(pend)}</div>
+        <div class="pista" style="margin:0 0 6px"><span style="width:${p * 100}%"></span></div>
+        <div class="estado-deuda">Pagado ${pesos(pag)} de ${pesos(d.monto)} · desde el ${fechaCorta(d.fecha)}</div>
+        ${d.nota ? `<p class="texto-ayuda" style="margin:8px 0 0">${esc(d.nota)}</p>` : ''}
+      </div>
+      ${pend ? `<button class="btn prim ancho" type="button" data-a="nuevoAporte" data-id="${d.id}">${ic('mas', 'p')} Agregar aporte</button>` : ''}
+      <div class="campo"><span>Aportes</span>
+        ${aportes.length ? `<ul class="lista">${aportes.map(a => `<li><button class="mov" type="button" data-a="editarAporte" data-id="${d.id}" data-ap="${a.id}">
+          <span class="burbuja" style="background:#e8f5ea;color:var(--texto-ingreso)">${ic('check')}</span>
+          <span class="txt"><div class="t1">${pesos(a.monto)}</div><div class="t2">${esc([fechaCorta(a.fecha), a.nota, a.movId ? 'también en gastos' : ''].filter(Boolean).join(' · '))}</div></span>${ic('der')}</button></li>`).join('')}</ul>`
+          : '<p class="texto-ayuda" style="margin:0">Aún no has registrado aportes.</p>'}
+      </div>
+      <div class="acciones">
+        <button class="btn sec" type="button" data-a="editarDeuda" data-id="${d.id}">${ic('lapiz', 'p')} Editar</button>
+        <button class="btn peligro" type="button" data-a="eliminarDeuda" data-id="${d.id}">${ic('basura', 'p')} Eliminar</button>
+      </div>
+    </div>`);
+}
+
+let FD = null;
+function abrirFormDeuda(d) {
+  FD = d ? { ...d } : { id: null, nombre: '', monto: 0, fecha: hoyISO(), nota: '', aportes: [] };
+  abrirHoja(`<div class="agarre"></div>
+    <div class="hoja-cab"><h2>${FD.id ? 'Editar deuda' : 'Nueva deuda'}</h2>
+      <button class="btn-icono" type="button" data-a="${FD.id ? 'volverDeuda' : 'cerrar'}" data-id="${FD.id || ''}" aria-label="Cerrar">${ic('cerrar')}</button></div>
+    <div class="hoja-cuerpo">
+      <label class="campo"><span>¿A quién o qué le debes?</span><input id="d-nombre" class="entrada" type="text" maxlength="50" placeholder="Ej.: préstamo del banco, tarjeta, Juan" value="${esc(FD.nombre)}"></label>
+      <label class="campo"><span>Monto total que debes</span><input id="d-monto" class="entrada monto" type="text" inputmode="numeric" autocomplete="off" placeholder="$0" data-in="monto" value="${FD.monto ? '$' + miles(FD.monto) : ''}"></label>
+      ${FD.id ? '' : `<label class="campo"><span>¿Ya has pagado una parte? (opcional)</span><input id="d-pagado" class="entrada" type="text" inputmode="numeric" autocomplete="off" placeholder="$0" data-in="monto"></label>`}
+      <label class="campo"><span>Fecha de la deuda</span><input id="d-fecha" class="entrada" type="date" value="${FD.fecha}"></label>
+      <label class="campo"><span>Nota (opcional)</span><input id="d-nota" class="entrada" type="text" maxlength="120" placeholder="Ej.: cuotas de $200.000 cada mes" value="${esc(FD.nota)}"></label>
+      <div class="error" id="f-error"></div>
+      <button class="btn prim ancho" type="button" data-a="guardarDeuda">${ic('check', 'p')} Guardar</button>
+    </div>`);
+  if (!FD.id) $('#d-nombre').focus();
+}
+async function guardarDeuda() {
+  const err = $('#f-error');
+  const nombre = $('#d-nombre').value.trim();
+  const monto = Number($('#d-monto').value.replace(/\D/g, '')) || 0;
+  const yaPagado = $('#d-pagado') ? Number($('#d-pagado').value.replace(/\D/g, '')) || 0 : 0;
+  const fecha = $('#d-fecha').value || hoyISO();
+  const nota = $('#d-nota').value.trim();
+  if (!nombre) { err.textContent = 'Escribe a quién o qué le debes.'; return; }
+  if (!monto) { err.textContent = 'Escribe el monto que debes.'; return; }
+  const pagado = FD.id ? pagadoDe(FD) : yaPagado;
+  if (pagado > monto) { err.textContent = `El monto no puede ser menor a lo que ya pagaste (${pesos(pagado)}).`; return; }
+  const d = { id: FD.id || nuevoId(), nombre, monto, fecha, nota, creado: FD.creado || Date.now(), aportes: FD.aportes || [] };
+  if (!FD.id && yaPagado) d.aportes = [{ id: nuevoId(), monto: yaPagado, fecha, nota: 'Pagado antes de registrarla', creado: Date.now(), movId: '', inicial: true }];
+  await DB.poner('deudas', d);
+  const i = S.deudas.findIndex(x => x.id === d.id);
+  if (i >= 0) S.deudas[i] = d; else S.deudas.push(d);
+  render();
+  if (FD.id) { abrirDeuda(d.id); aviso('Deuda actualizada'); } else { cerrarHoja(); aviso('Deuda agregada'); }
+}
+async function eliminarDeuda(id) {
+  const d = S.deudas.find(x => x.id === id);
+  const n = (d.aportes || []).length;
+  const ok = await confirmar({
+    titulo: `¿Eliminar «${esc(d.nombre)}»?`,
+    texto: `Se borrará la deuda${n ? ` y sus ${n} ${n === 1 ? 'aporte' : 'aportes'}` : ''}. Los gastos que ya registraste por esos aportes se conservan en tus movimientos. No se puede deshacer.`,
+    boton: 'Eliminar', peligro: true,
+  });
+  if (!ok) { abrirDeuda(id); return; }
+  await DB.quitar('deudas', id);
+  S.deudas = S.deudas.filter(x => x.id !== id);
+  const ligados = S.movs.filter(m => m.deudaId === id).map(m => { const c = { ...m }; delete c.deudaId; return c; });
+  if (ligados.length) {
+    await DB.poner('movimientos', ligados);
+    S.movs = S.movs.map(m => ligados.find(l => l.id === m.id) || m);
+  }
+  render();
+  aviso('Deuda eliminada');
+}
+
+function catDeudas() {
+  return catsDe('gasto').find(c => normal(c.nombre) === 'deudas') || catsDe('gasto').find(c => c.icono === 'tarjeta') || null;
+}
+async function asegurarCatDeudas() {
+  let c = catDeudas();
+  if (c) return c;
+  c = { id: nuevoId(), tipo: 'gasto', nombre: 'Deudas', icono: 'tarjeta', color: '#64748b', presupuesto: 0, orden: Math.max(0, ...S.cats.map(x => x.orden ?? 0)) + 1 };
+  await DB.poner('categorias', c);
+  S.cats.push(c);
+  return c;
+}
+const notaAporte = (d, nota) => 'Aporte a ' + d.nombre + (nota ? ' · ' + nota : '');
+
+let FA = null;
+function abrirFormAporte(deudaId, aporteId) {
+  const d = S.deudas.find(x => x.id === deudaId);
+  if (!d) return;
+  const a = aporteId ? (d.aportes || []).find(x => x.id === aporteId) : null;
+  FA = a ? { ...a, deudaId } : { id: null, deudaId, monto: 0, fecha: hoyISO(), nota: '', movId: '' };
+  const tope = pendienteDe(d) + (a ? a.monto : 0);
+  const cat = catDeudas();
+  abrirHoja(`<div class="agarre"></div>
+    <div class="hoja-cab"><h2>${a ? 'Editar aporte' : 'Nuevo aporte'}</h2>
+      <button class="btn-icono" type="button" data-a="volverDeuda" data-id="${d.id}" aria-label="Volver">${ic('cerrar')}</button></div>
+    <div class="hoja-cuerpo">
+      <p class="texto-ayuda" style="margin:0">A «${esc(d.nombre)}» · ${a ? 'máximo' : 'te falta pagar'} ${pesos(tope)}</p>
+      <input id="a-monto" class="entrada monto" type="text" inputmode="numeric" autocomplete="off" placeholder="$0" aria-label="Monto del aporte" data-in="monto" value="${FA.monto ? '$' + miles(FA.monto) : ''}">
+      <div class="chips" style="margin:-6px 0 0"><button class="chip" type="button" data-a="aporteTodo" data-v="${tope}">Pagar todo (${pesos(tope)})</button></div>
+      <label class="campo"><span>Fecha</span><input id="a-fecha" class="entrada" type="date" value="${FA.fecha}"></label>
+      <label class="campo"><span>Nota (opcional)</span><input id="a-nota" class="entrada" type="text" maxlength="80" placeholder="Ej.: cuota de diciembre" value="${esc(FA.nota)}"></label>
+      ${a ? (a.movId ? '<p class="texto-ayuda" style="margin:0">Este aporte también está en tus gastos; se actualizará allá.</p>' : '')
+        : `<label class="casilla"><input id="a-gasto" type="checkbox" checked><span><b>Registrarlo también como gasto</b>Se suma a tus gastos del mes en la categoría «${esc(cat ? cat.nombre : 'Deudas')}».</span></label>`}
+      <div class="error" id="f-error"></div>
+      <div class="acciones">
+        ${a ? `<button class="btn peligro" type="button" data-a="eliminarAporte">${ic('basura', 'p')} Eliminar</button>` : ''}
+        <button class="btn prim" type="button" data-a="guardarAporte">${ic('check', 'p')} Guardar</button>
+      </div>
+    </div>`);
+  if (!a) $('#a-monto').focus();
+}
+async function guardarAporte() {
+  const err = $('#f-error');
+  const d = S.deudas.find(x => x.id === FA.deudaId);
+  const viejo = FA.id ? (d.aportes || []).find(x => x.id === FA.id) : null;
+  const tope = pendienteDe(d) + (viejo ? viejo.monto : 0);
+  const monto = Number($('#a-monto').value.replace(/\D/g, '')) || 0;
+  const fecha = $('#a-fecha').value || hoyISO();
+  const nota = $('#a-nota').value.trim();
+  if (!monto) { err.textContent = 'Escribe el monto del aporte.'; return; }
+  if (monto > tope) { err.textContent = `Es más de lo que debes (${pesos(tope)}).`; return; }
+  const ap = { id: FA.id || nuevoId(), monto, fecha, nota, creado: FA.creado || Date.now(), movId: FA.movId || '' };
+  if (!FA.id && $('#a-gasto')?.checked) {
+    const cat = await asegurarCatDeudas();
+    const m = { id: nuevoId(), tipo: 'gasto', monto, fecha, categoriaId: cat.id, nota: notaAporte(d, nota), creado: Date.now(), deudaId: d.id };
+    await DB.poner('movimientos', m);
+    S.movs.push(m);
+    ap.movId = m.id;
+  } else if (FA.id && ap.movId) {
+    const m = S.movs.find(x => x.id === ap.movId);
+    if (m) {
+      const m2 = { ...m, monto, fecha, nota: notaAporte(d, nota) };
+      await DB.poner('movimientos', m2);
+      S.movs = S.movs.map(x => (x.id === m2.id ? m2 : x));
+    }
+  }
+  ordenarMovs();
+  const d2 = { ...d, aportes: FA.id ? d.aportes.map(x => (x.id === ap.id ? ap : x)) : [...(d.aportes || []), ap] };
+  await DB.poner('deudas', d2);
+  S.deudas = S.deudas.map(x => (x.id === d2.id ? d2 : x));
+  render();
+  abrirDeuda(d2.id);
+  aviso(pendienteDe(d2) <= 0 ? '¡Terminaste de pagar esta deuda!' : 'Aporte guardado');
+}
+async function eliminarAporte() {
+  const d = S.deudas.find(x => x.id === FA.deudaId);
+  const a = d.aportes.find(x => x.id === FA.id);
+  const ligado = a.movId && S.movs.some(m => m.id === a.movId);
+  const ok = await confirmar({ titulo: '¿Eliminar este aporte?', texto: `${pesos(a.monto)} del ${fechaCorta(a.fecha)}.${ligado ? ' También se borrará el gasto que se registró con él.' : ''} No se puede deshacer.`, boton: 'Eliminar', peligro: true });
+  if (!ok) { abrirFormAporte(d.id, a.id); return; }
+  if (ligado) { await DB.quitar('movimientos', a.movId); S.movs = S.movs.filter(m => m.id !== a.movId); }
+  const d2 = { ...d, aportes: d.aportes.filter(x => x.id !== a.id) };
+  await DB.poner('deudas', d2);
+  S.deudas = S.deudas.map(x => (x.id === d2.id ? d2 : x));
+  render();
+  abrirDeuda(d2.id);
+  aviso('Aporte eliminado');
+}
+
 /* ================= Vista: Ajustes ================= */
 function vAjustes() {
   const tipo = S.ajTipo;
   const ultima = S.aj.ultimaCopia ? new Date(S.aj.ultimaCopia) : null;
+  const general = S.aj.presupuestoGeneral || 0;
+  const lista = catsDe(tipo);
+  const filasCat = S.ordenando
+    ? lista.map((c, i) => `<div class="opcion" ${i === 0 ? 'style="border-top:0"' : ''}>${burbuja(c)}
+        <span class="txt"><div class="t1">${esc(c.nombre)}</div></span>
+        <button class="btn-icono" type="button" data-a="moverCat" data-id="${c.id}" data-k="-1" aria-label="Subir ${esc(c.nombre)}" ${i === 0 ? 'disabled' : ''}>${ic('arribaC')}</button>
+        <button class="btn-icono" type="button" data-a="moverCat" data-id="${c.id}" data-k="1" aria-label="Bajar ${esc(c.nombre)}" ${i === lista.length - 1 ? 'disabled' : ''}>${ic('abajoC')}</button></div>`).join('')
+    : lista.map(c => `<button class="opcion" type="button" data-a="editarCat" data-id="${c.id}">${burbuja(c)}
+        <span class="txt"><div class="t1">${esc(c.nombre)}</div>${tipo === 'gasto' ? `<div class="t2">${c.presupuesto > 0 ? 'Presupuesto: ' + pesos(c.presupuesto) + ' al mes' : 'Sin presupuesto'}</div>` : ''}</span>${ic('der')}</button>`).join('');
   let h = `<header class="cabecera"><h1>Ajustes</h1></header>
-  <section class="tarjeta"><h2>Categorías y presupuestos</h2>
+  <section class="tarjeta"><h2>Presupuesto general</h2>
+    <button class="opcion" type="button" data-a="pptoGeneral"><span class="burbuja" style="background:#0f766e;color:#fff">${ic('meta')}</span>
+      <span class="txt"><div class="t1">Presupuesto del mes</div><div class="t2">${general ? pesos(general) + ' al mes, sumando todas las categorías' : 'Sin definir'}</div></span>${ic('der')}</button>
+  </section>
+  <section class="tarjeta"><h2>Categorías y presupuestos <button class="enlace" type="button" data-a="ordenar">${S.ordenando ? 'Listo' : 'Ordenar'}</button></h2>
     <div class="segmento" style="margin-bottom:10px">
       <button type="button" class="${tipo === 'gasto' ? 'on' : ''}" data-a="ajTipo" data-v="gasto">Gastos</button>
       <button type="button" class="${tipo === 'ingreso' ? 'on' : ''}" data-a="ajTipo" data-v="ingreso">Ingresos</button>
     </div>
-    ${catsDe(tipo).map(c => `<button class="opcion" type="button" data-a="editarCat" data-id="${c.id}">${burbuja(c)}
-      <span class="txt"><div class="t1">${esc(c.nombre)}</div>${tipo === 'gasto' ? `<div class="t2">${c.presupuesto > 0 ? 'Presupuesto: ' + pesos(c.presupuesto) + ' al mes' : 'Sin presupuesto'}</div>` : ''}</span>${ic('der')}</button>`).join('')}
-    <button class="btn sec ancho" type="button" data-a="nuevaCat" style="margin-top:10px">${ic('mas', 'p')} Nueva categoría</button>
+    ${S.ordenando ? '<p class="texto-ayuda">Usa las flechas para subir o bajar cada categoría. Este orden se usa al registrar un gasto. Toca «Listo» al terminar.</p>' : ''}
+    ${filasCat}
+    ${S.ordenando ? `<button class="btn prim ancho" type="button" data-a="ordenar" style="margin-top:10px">${ic('check', 'p')} Listo</button>`
+      : `<button class="btn sec ancho" type="button" data-a="nuevaCat" style="margin-top:10px">${ic('mas', 'p')} Nueva categoría</button>`}
   </section>
 
   <section class="tarjeta"><h2>Copia de seguridad</h2>
@@ -655,18 +934,20 @@ function vAjustes() {
   }
 
   h += `<section class="tarjeta"><h2>Datos</h2>
-    <p class="texto-ayuda">${S.movs.length} movimientos y ${S.cats.length} categorías guardados en este teléfono.</p>
+    <p class="texto-ayuda">${S.movs.length} movimientos, ${S.deudas.length} deudas y ${S.cats.length} categorías guardados en este teléfono.</p>
     <button class="opcion peligro" type="button" data-a="borrarTodo"><span class="burbuja" style="background:var(--peligro-suave);color:#b42324">${ic('basura')}</span>
-      <span class="txt"><div class="t1">Borrar todos los datos</div><div class="t2">Elimina movimientos y categorías de este teléfono</div></span></button>
+      <span class="txt"><div class="t1">Borrar todos los datos</div><div class="t2">Elimina movimientos, deudas y categorías de este teléfono</div></span></button>
   </section>
   <p class="texto-ayuda" style="text-align:center">Mis gastos · versión 1.0</p>`;
   return h;
 }
 
 /* ================= Render general ================= */
-const VISTAS = { inicio: vInicio, movimientos: vMovimientos, estadisticas: vEstadisticas, ajustes: vAjustes };
+const VISTAS = { inicio: vInicio, movimientos: vMovimientos, estadisticas: vEstadisticas, deudas: vDeudas, ajustes: vAjustes };
 function render(arriba) {
-  $('#vista').innerHTML = VISTAS[S.vista]();
+  const version = S.hayVersion ? `<div class="banner">${ic('info')}<div style="flex:1"><b>Hay una versión nueva de la app</b>Toca «Actualizar» para usarla. Tus datos no cambian.
+    <div><button class="btn prim chico" type="button" data-a="recargar">Actualizar</button></div></div></div>` : '';
+  $('#vista').innerHTML = version + VISTAS[S.vista]();
   pintarBarra();
   if (arriba) window.scrollTo(0, 0);
 }
@@ -733,6 +1014,7 @@ function pintarFormMov() {
       <div class="campo"><span>Categoría</span>
         <div class="rejilla-cat">${cats.map(c => `<button type="button" class="opc-cat ${F.categoriaId === c.id ? 'on' : ''}" data-a="fCat" data-id="${c.id}">${burbuja(c)}<span>${esc(c.nombre)}</span></button>`).join('')}</div>
       </div>
+      ${F.deudaId && S.deudas.some(d => d.id === F.deudaId) ? `<p class="texto-ayuda" style="margin:0">${ic('recibo', 'p')} Es un aporte a «${esc(S.deudas.find(d => d.id === F.deudaId).nombre)}». Si cambias el monto o la fecha, el aporte también cambia.</p>` : ''}
       <label class="campo"><span>Fecha</span><input id="f-fecha" class="entrada" type="date" value="${F.fecha}" max="2100-12-31"></label>
       <label class="campo"><span>Nota (opcional)</span><input id="f-nota" class="entrada" type="text" maxlength="120" placeholder="${F.tipo === 'gasto' ? 'Ej.: almuerzo con amigos' : 'Ej.: pago de la quincena'}" value="${esc(F.nota)}" enterkeyhint="done"></label>
       <div class="error" id="f-error"></div>
@@ -757,7 +1039,15 @@ async function guardarMov() {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(F.fecha)) { err.textContent = 'Elige una fecha válida.'; return; }
   const nuevo = !F.id;
   const m = { id: F.id || nuevoId(), tipo: F.tipo, monto: F.monto, fecha: F.fecha, categoriaId: F.categoriaId, nota: F.nota, creado: F.creado || Date.now() };
+  if (F.deudaId) m.deudaId = F.deudaId;
   try { await DB.poner('movimientos', m); } catch (e) { err.textContent = 'No se pudo guardar. Intenta de nuevo.'; return; }
+  // Si es el gasto de un aporte, el aporte queda con el mismo monto y fecha.
+  const deuda = m.deudaId && S.deudas.find(d => d.id === m.deudaId);
+  if (deuda) {
+    const d2 = { ...deuda, aportes: (deuda.aportes || []).map(a => (a.movId === m.id ? { ...a, monto: m.monto, fecha: m.fecha } : a)) };
+    await DB.poner('deudas', d2);
+    S.deudas = S.deudas.map(x => (x.id === d2.id ? d2 : x));
+  }
   const i = S.movs.findIndex(x => x.id === m.id);
   if (i >= 0) S.movs[i] = m; else S.movs.push(m);
   ordenarMovs();
@@ -769,9 +1059,15 @@ async function guardarMov() {
 async function eliminarMov() {
   const id = F.id;
   const m = S.movs.find(x => x.id === id);
-  const ok = await confirmar({ titulo: '¿Eliminar este movimiento?', texto: `${catDe(m.categoriaId).nombre} por ${pesos(m.monto)} del ${fechaCorta(m.fecha)}. Esta acción no se puede deshacer.`, boton: 'Eliminar', peligro: true });
+  const deuda = m.deudaId && S.deudas.find(d => d.id === m.deudaId && (d.aportes || []).some(a => a.movId === m.id));
+  const ok = await confirmar({ titulo: '¿Eliminar este movimiento?', texto: `${esc(catDe(m.categoriaId).nombre)} por ${pesos(m.monto)} del ${fechaCorta(m.fecha)}.${deuda ? ` También se quitará el aporte de «${esc(deuda.nombre)}».` : ''} Esta acción no se puede deshacer.`, boton: 'Eliminar', peligro: true });
   if (!ok) { abrirFormMov(m); return; }
   await DB.quitar('movimientos', id);
+  if (deuda) {
+    const d2 = { ...deuda, aportes: deuda.aportes.filter(a => a.movId !== m.id) };
+    await DB.poner('deudas', d2);
+    S.deudas = S.deudas.map(x => (x.id === d2.id ? d2 : x));
+  }
   S.movs = S.movs.filter(x => x.id !== id);
   render();
   aviso('Movimiento eliminado');
@@ -878,7 +1174,7 @@ async function entregarArchivo(nombre, contenido, mime) {
   return true;
 }
 async function guardarCopia() {
-  const datos = { app: 'mis-gastos', version: 1, fecha: new Date().toISOString(), categorias: S.cats, movimientos: S.movs };
+  const datos = { app: 'mis-gastos', version: 2, fecha: new Date().toISOString(), categorias: S.cats, movimientos: S.movs, deudas: S.deudas, presupuestoGeneral: S.aj.presupuestoGeneral || 0 };
   const ok = await entregarArchivo(`mis-gastos-copia-${hoyISO()}.json`, JSON.stringify(datos), 'application/json');
   if (ok) { await guardarAjuste('ultimaCopia', Date.now()); render(); aviso('Copia lista'); }
 }
@@ -912,9 +1208,17 @@ function limpiarCopia(d) {
   }));
   const movs = d.movimientos.filter(m => m && typeof m.id === 'string' && (m.tipo === 'gasto' || m.tipo === 'ingreso') && /^\d{4}-\d{2}-\d{2}$/.test(m.fecha) && Number(m.monto) > 0).map(m => ({
     id: m.id, tipo: m.tipo, monto: Math.round(Number(m.monto)), fecha: m.fecha, categoriaId: String(m.categoriaId || ''), nota: String(m.nota || '').slice(0, 120), creado: Number(m.creado) || 0,
+    ...(typeof m.deudaId === 'string' && m.deudaId ? { deudaId: m.deudaId } : {}),
+  }));
+  const fechaOk = f => /^\d{4}-\d{2}-\d{2}$/.test(f);
+  const deudas = (Array.isArray(d.deudas) ? d.deudas : []).filter(x => x && typeof x.id === 'string' && typeof x.nombre === 'string' && Number(x.monto) > 0).map(x => ({
+    id: x.id, nombre: x.nombre.slice(0, 50), monto: Math.round(Number(x.monto)), fecha: fechaOk(x.fecha) ? x.fecha : hoyISO(), nota: String(x.nota || '').slice(0, 120), creado: Number(x.creado) || 0,
+    aportes: (Array.isArray(x.aportes) ? x.aportes : []).filter(a => a && typeof a.id === 'string' && Number(a.monto) > 0 && fechaOk(a.fecha)).map(a => ({
+      id: a.id, monto: Math.round(Number(a.monto)), fecha: a.fecha, nota: String(a.nota || '').slice(0, 80), creado: Number(a.creado) || 0, movId: typeof a.movId === 'string' ? a.movId : '', ...(a.inicial === true ? { inicial: true } : {}),
+    })),
   }));
   if (!cats.some(c => c.tipo === 'gasto') || !cats.some(c => c.tipo === 'ingreso')) return null;
-  return { cats, movs, fecha: d.fecha };
+  return { cats, movs, deudas, fecha: d.fecha, presupuestoGeneral: Math.max(0, Math.round(Number(d.presupuestoGeneral) || 0)) };
 }
 async function restaurarDesde(archivo) {
   let datos;
@@ -926,20 +1230,21 @@ async function restaurarDesde(archivo) {
   const f = datos.fecha ? new Date(datos.fecha) : null;
   const ok = await confirmar({
     titulo: '¿Restaurar esta copia?',
-    texto: `La copia${f && !isNaN(f) ? ' del ' + f.getDate() + ' de ' + MESES[f.getMonth()] + ' de ' + f.getFullYear() : ''} tiene ${datos.movs.length} movimientos. Reemplazará los ${S.movs.length} movimientos que hay ahora en este teléfono.`,
+    texto: `La copia${f && !isNaN(f) ? ' del ' + f.getDate() + ' de ' + MESES[f.getMonth()] + ' de ' + f.getFullYear() : ''} tiene ${datos.movs.length} movimientos y ${datos.deudas.length} deudas. Reemplazará lo que hay ahora en este teléfono (${S.movs.length} movimientos y ${S.deudas.length} deudas).`,
     boton: 'Restaurar',
     peligro: S.movs.length > 0,
   });
   if (!ok) return;
-  await DB.reemplazarTodo(datos.cats, datos.movs);
-  S.cats = datos.cats; S.movs = datos.movs;
+  await DB.reemplazarTodo(datos.cats, datos.movs, datos.deudas);
+  S.cats = datos.cats; S.movs = datos.movs; S.deudas = datos.deudas;
+  await guardarAjuste('presupuestoGeneral', datos.presupuestoGeneral);
   ordenarMovs();
   render();
   aviso('Copia restaurada');
 }
 async function borrarTodo() {
   abrirHoja(`<div class="dialogo"><h2>¿Borrar todos los datos?</h2>
-    <p>Se eliminarán ${S.movs.length} movimientos y tus categorías de este teléfono. No se puede deshacer. Si quieres conservarlos, guarda antes una copia.</p>
+    <p>Se eliminarán ${S.movs.length} movimientos, ${S.deudas.length} deudas y tus categorías de este teléfono. No se puede deshacer. Si quieres conservarlos, guarda antes una copia.</p>
     <label class="campo" style="margin-bottom:18px"><span>Para confirmar escribe BORRAR</span><input id="d-borrar" class="entrada" type="text" autocomplete="off" autocapitalize="characters" data-in="confirmaBorrar"></label>
     <div class="acciones"><button class="btn sec" type="button" data-a="cerrar">Cancelar</button>
     <button id="d-borrar-si" class="btn peligro lleno" type="button" data-a="borrarSi" disabled>Borrar todo</button></div></div>`, true);
@@ -947,8 +1252,9 @@ async function borrarTodo() {
 async function borrarSi() {
   cerrarHoja();
   const cats = categoriasIniciales();
-  await DB.reemplazarTodo(cats, []);
-  S.cats = cats; S.movs = [];
+  await DB.reemplazarTodo(cats, [], []);
+  S.cats = cats; S.movs = []; S.deudas = [];
+  await guardarAjuste('presupuestoGeneral', 0);
   render(true);
   aviso('Datos borrados');
 }
@@ -996,7 +1302,37 @@ document.addEventListener('pointermove', e => {
 
 /* ================= Acciones ================= */
 const ACC = {
-  ir(el) { S.vista = el.dataset.v; if (S.vista === 'movimientos') S.limite = 150; render(true); },
+  ir(el) { S.vista = el.dataset.v; S.ordenando = false; if (S.vista === 'movimientos') S.limite = 150; render(true); },
+  pptoGeneral() { abrirPptoGeneral(); },
+  recargar() { location.reload(); },
+  nuevaDeuda() { abrirFormDeuda(null); },
+  verDeuda(el) { abrirDeuda(el.dataset.id); },
+  volverDeuda(el) { if (el.dataset.id) abrirDeuda(el.dataset.id); else cerrarHoja(); },
+  editarDeuda(el) { const d = S.deudas.find(x => x.id === el.dataset.id); if (d) abrirFormDeuda(d); },
+  guardarDeuda() { guardarDeuda(); },
+  eliminarDeuda(el) { eliminarDeuda(el.dataset.id); },
+  nuevoAporte(el) { abrirFormAporte(el.dataset.id, null); },
+  editarAporte(el) { abrirFormAporte(el.dataset.id, el.dataset.ap); },
+  aporteTodo(el) { $('#a-monto').value = '$' + miles(Number(el.dataset.v)); $('#f-error').textContent = ''; },
+  guardarAporte() { guardarAporte(); },
+  eliminarAporte() { eliminarAporte(); },
+  pgGuardar() {
+    const v = Number($('#pg-monto').value.replace(/\D/g, '')) || 0;
+    if (!v) { $('#f-error').textContent = 'Escribe el monto del presupuesto.'; return; }
+    guardarPptoGeneral(v);
+  },
+  pgQuitar() { guardarPptoGeneral(0); },
+  ordenar() { S.ordenando = !S.ordenando; render(); },
+  async moverCat(el) {
+    const lista = catsDe(S.ajTipo);
+    const i = lista.findIndex(c => c.id === el.dataset.id), j = i + Number(el.dataset.k);
+    if (i < 0 || j < 0 || j >= lista.length) return;
+    [lista[i], lista[j]] = [lista[j], lista[i]];
+    const cambiadas = lista.map((c, k) => ({ ...c, orden: k }));
+    await DB.poner('categorias', cambiadas);
+    S.cats = S.cats.filter(c => c.tipo !== S.ajTipo).concat(cambiadas);
+    render();
+  },
   nuevoMov() { abrirFormMov(null); },
   editarMov(el) { const m = S.movs.find(x => x.id === el.dataset.id); if (m) abrirFormMov(m); },
   cerrar() { cerrarHoja(); },
@@ -1098,6 +1434,7 @@ async function iniciar() {
       await DB.poner('categorias', S.cats);
     }
     S.movs = await DB.todos('movimientos');
+    S.deudas = await DB.todos('deudas');
     (await DB.todos('ajustes')).forEach(a => { S.aj[a.clave] = a.valor; });
     ordenarMovs();
     render();
@@ -1108,6 +1445,12 @@ async function iniciar() {
   }
   if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
   if ('serviceWorker' in navigator && !/^(localhost|127\.0\.0\.1)$/.test(location.hostname)) {
+    const habiaVersion = !!navigator.serviceWorker.controller;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!habiaVersion || S.hayVersion) return;
+      S.hayVersion = true;
+      if ($('#capa').hidden) render();
+    });
     navigator.serviceWorker.register('sw.js').catch(() => {});
   }
 }

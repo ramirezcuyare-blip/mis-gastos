@@ -83,7 +83,7 @@ svg.ic.g { width: 26px; height: 26px; }
 .banner button { margin-top: 8px; }
 
 /* ---------- Presupuestos ---------- */
-.ppto { padding: 10px 0; border-top: 1px solid var(--linea); }
+.ppto { display: block; width: 100%; text-align: left; background: none; border: 0; padding: 10px 0; border-top: 1px solid var(--linea); color: var(--tinta); }
 .ppto:first-of-type { border-top: 0; padding-top: 0; }
 .ppto .fila { display: flex; align-items: center; gap: 10px; font-size: 15px; }
 .ppto .fila .nom { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -242,10 +242,10 @@ details.tabla summary::-webkit-details-marker { display: none; }
   background: rgba(255, 255, 255, .94);
   -webkit-backdrop-filter: saturate(180%) blur(16px); backdrop-filter: saturate(180%) blur(16px);
   border-top: 1px solid var(--linea);
-  display: grid; grid-template-columns: repeat(4, 1fr);
+  display: grid; grid-template-columns: repeat(5, 1fr);
   padding-bottom: var(--abajo);
 }
-#barra button { border: 0; background: none; height: var(--barra); display: grid; place-items: center; align-content: center; gap: 3px; font-size: 11px; color: var(--tinta-3); font-weight: 500; }
+#barra button { border: 0; background: none; height: var(--barra); display: grid; place-items: center; align-content: center; gap: 3px; font-size: 10.5px; min-width: 0; padding: 0 2px; white-space: nowrap; color: var(--tinta-3); font-weight: 500; }
 #barra button.on { color: var(--acento); }
 
 #btn-nuevo {
@@ -285,3 +285,11 @@ details.tabla summary::-webkit-details-marker { display: none; }
 @media (min-width: 600px) {
   #barra { left: 50%; transform: translateX(-50%); max-width: 560px; border-left: 1px solid var(--linea); border-right: 1px solid var(--linea); }
 }
+
+/* ---------- Deudas ---------- */
+.estado-deuda { font-size: 14px; color: var(--tinta-2); display: flex; align-items: center; gap: 6px; }
+.saldo .pista { margin-left: 0; }
+.casilla { display: flex; gap: 12px; align-items: flex-start; background: var(--fondo); border-radius: 12px; padding: 12px; font-size: 13px; color: var(--tinta-2); }
+.casilla input { width: 22px; height: 22px; margin: 0; accent-color: var(--acento); flex: none; }
+.casilla b { display: block; color: var(--tinta); font-size: 15px; font-weight: 500; margin-bottom: 2px; }
+.texto-ayuda .ic { vertical-align: -3px; }

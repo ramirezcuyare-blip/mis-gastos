@@ -1,5 +1,5 @@
 // Permite abrir la app sin internet. Al cambiar cualquier archivo, sube el número de VERSION.
-const VERSION = 'mis-gastos-v1';
+const VERSION = 'mis-gastos-v2';
 const ARCHIVOS = [
   './',
   'index.html',
