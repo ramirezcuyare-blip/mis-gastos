@@ -1,7 +1,7 @@
 'use strict';
 /* Mis gastos — registro personal de gastos e ingresos.
    Todo se guarda solo en este teléfono (IndexedDB). Sin servidores ni cuentas. */
-const VERSION_APP = '4';
+const VERSION_APP = '5';
 
 /* ================= Íconos de línea ================= */
 const IC = {
@@ -34,6 +34,10 @@ const IC = {
   calendario: '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/><path d="m9 15 2 2 4-4"/>',
   abajoC: '<path d="m6 9 6 6 6-6"/>',
   meta: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.3"/>',
+  billetera: '<path d="M4 7h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a1 1 0 0 1-1-1V7z"/><path d="M4 7l11-3v3"/><path d="M16 13.5h.01"/>',
+  banco: '<path d="M3 10 12 4l9 6"/><path d="M5 10v8M9.5 10v8M14.5 10v8M19 10v8M3 20h18"/>',
+  flechas: '<path d="M4 8h14l-3-3M20 16H6l3 3"/>',
+  balanza: '<path d="M12 4v16M7 20h10M5 8h14"/><path d="m5 8-3 6a3 3 0 0 0 6 0L5 8zM19 8l-3 6a3 3 0 0 0 6 0l-3-6z"/>',
   // Categorías
   comida: '<path d="M6 3v7a2 2 0 0 0 4 0V3M8 10v11"/><path d="M17 21V3c-2 1.5-3 4-3 7v3h3"/>',
   mercado: '<circle cx="9" cy="20" r="1.3"/><circle cx="18" cy="20" r="1.3"/><path d="M2 3h3l2.6 12.2a1 1 0 0 0 1 .8h9.6a1 1 0 0 0 1-.8L21 7H6"/>',
@@ -76,6 +80,7 @@ const DIAS = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', '
 const cap = s => s.charAt(0).toUpperCase() + s.slice(1);
 const miles = n => String(Math.abs(Math.round(n))).replace(/\B(?=(\d{3})+(?!\d))/g, '.');
 const pesos = n => (n < 0 ? '-' : '') + '$' + miles(n);
+const cuantos = (n, uno, varios) => `${n} ${n === 1 ? uno : varios}`;
 function pesosCortos(n) {
   const a = Math.abs(n), s = n < 0 ? '-' : '';
   if (a >= 1e6) return s + '$' + (a / 1e6).toFixed(a >= 1e7 ? 0 : 1).replace('.', ',').replace(',0', '') + ' M';
@@ -195,7 +200,7 @@ const S = {
   movs: [], cats: [], aj: {},
   vista: 'inicio',
   mes: hoyISO().slice(0, 7),
-  f: { texto: '', tipo: 'todos', cat: '', desde: '', hasta: '' },
+  f: { texto: '', tipo: 'todos', cat: '', desde: '', hasta: '', cuenta: '' },
   verFiltros: false,
   limite: 150,
   est: { modo: 'mes', mes: hoyISO().slice(0, 7), anio: new Date().getFullYear(), cat: 'gasto' },
@@ -206,6 +211,8 @@ const S = {
   metas: [],
   ingFijos: [],   // ingresos que llegan en fechas fijas (salario)
   prestamos: [],  // plata que te deben
+  cuentas: [],    // efectivo, Nequi, banco, tarjetas de crédito
+  transf: [],     // transferencias entre cuentas
   comp: 'deudas',
   deudaVista: 'debo',
   hayVersion: false,
@@ -233,7 +240,8 @@ function burbuja(c, grande) {
 }
 function filaMov(m, conFecha) {
   const c = catDe(m.categoriaId);
-  const t2 = [conFecha ? fechaCorta(m.fecha) : '', m.nota].filter(Boolean).join(' · ') || (m.tipo === 'ingreso' ? 'Ingreso' : 'Gasto');
+  const cu = S.cuentas.length > 1 ? cuentaDe(m.cuentaId) : null;
+  const t2 = [conFecha ? fechaCorta(m.fecha) : '', m.nota, cu ? cu.nombre : ''].filter(Boolean).join(' · ') || (m.tipo === 'ingreso' ? 'Ingreso' : 'Gasto');
   const monto = m.tipo === 'ingreso' ? '+' + pesos(m.monto) : '-' + pesos(m.monto);
   return `<li><button class="mov" type="button" data-a="editarMov" data-id="${m.id}">
     ${burbuja(c)}
@@ -350,6 +358,7 @@ function vInicio() {
   if (S.mes === mesHoy()) {
     // Avisos del próximo pago (si llegó, si vence algo antes) o invitación a agregar el salario
     h += htmlPago(hp, cifra);
+    h += htmlCuentas(cifra);
     // Gastos fijos y cuotas que faltan por pagar este mes
     const pend = pendientesMes(S.mes);
     if (pend.length) {
@@ -401,6 +410,7 @@ function filtrar() {
   return S.movs.filter(m => {
     if (f.tipo !== 'todos' && m.tipo !== f.tipo) return false;
     if (f.cat && m.categoriaId !== f.cat) return false;
+    if (f.cuenta && m.cuentaId !== f.cuenta) return false;
     if (f.desde && m.fecha < f.desde) return false;
     if (f.hasta && m.fecha > f.hasta) return false;
     if (partes.length) {
@@ -410,7 +420,7 @@ function filtrar() {
     return true;
   });
 }
-const hayFiltrosExtra = () => !!(S.f.cat || S.f.desde || S.f.hasta);
+const hayFiltrosExtra = () => !!(S.f.cat || S.f.desde || S.f.hasta || S.f.cuenta);
 
 function htmlResultados() {
   const lista = filtrar();
@@ -420,7 +430,7 @@ function htmlResultados() {
   let resumen;
   if (S.f.tipo === 'gasto') resumen = `<span>${lista.length} ${lista.length === 1 ? 'gasto' : 'gastos'}</span><b>${pesos(t.gas)}</b>`;
   else if (S.f.tipo === 'ingreso') resumen = `<span>${lista.length} ${lista.length === 1 ? 'ingreso' : 'ingresos'}</span><b>${pesos(t.ing)}</b>`;
-  else resumen = `<span>${lista.length} movimientos · saldo</span><b>${pesos(t.saldo)}</b>`;
+  else resumen = `<span>${cuantos(lista.length, 'movimiento', 'movimientos')} · saldo</span><b>${pesos(t.saldo)}</b>`;
   let h = `<div class="total-filtro">${resumen}</div>`;
   const visibles = lista.slice(0, S.limite);
   const grupos = [];
@@ -459,6 +469,8 @@ function vMovimientos() {
         <optgroup label="Gastos">${opciones('gasto')}</optgroup>
         <optgroup label="Ingresos">${opciones('ingreso')}</optgroup>
       </select></label>
+      ${S.cuentas.length ? `<label class="campo"><span>Cuenta</span><select class="entrada" data-ch="cuenta">
+        <option value="">Todas las cuentas</option>${cuentasOrden().map(c => `<option value="${c.id}" ${f.cuenta === c.id ? 'selected' : ''}>${esc(c.nombre)}</option>`).join('')}</select></label>` : ''}
       <div class="chips" style="margin:0">${rapidos.map(([t, d, ha]) => `<button class="chip ${f.desde === d && f.hasta === ha ? 'on' : ''}" type="button" data-a="rango" data-d="${d}" data-h="${ha}">${t}</button>`).join('')}</div>
       <div class="dos">
         <label class="campo"><span>Desde</span><input class="entrada" type="date" data-ch="desde" value="${f.desde}"></label>
@@ -742,19 +754,20 @@ function sugerenciaMeta(m) {
   return `Guarda unos ${pesos(falta / Math.max(1, meses))} al mes para llegar en ${MESES[mo - 1]} de ${y}`;
 }
 // Lo que falta por pagar en un mes: gastos fijos y cuotas de deudas.
-function pendientesMes(ym) {
+function pendientesMes(ym, conTarjetas = true) {
   const items = fijosPendientes(ym).map(f => ({ clase: 'fijo', id: f.id, nombre: f.nombre, monto: f.monto, fecha: venceEn(f, ym), burbuja: burbuja(catDe(f.categoriaId)), ver: 'verFijo', pagar: 'pagarFijo' }));
   for (const d of S.deudas) {
     const monto = cuotaPendiente(d, ym);
     if (monto > 0) items.push({ clase: 'deuda', id: d.id, nombre: d.nombre, detalle: 'Cuota', monto, fecha: venceEn({ dia: d.diaPago }, ym), burbuja: BURBUJA_DEUDA(), ver: 'verDeuda', pagar: 'pagarCuota' });
   }
+  if (conTarjetas) items.push(...pagosTarjeta(ym));
   return items.sort((a, b) => a.fecha.localeCompare(b.fecha) || a.nombre.localeCompare(b.nombre, 'es'));
 }
 // Lo que queda libre este mes: saldo menos lo que falta por pagar y menos lo guardado en metas.
 function quedaLibre() {
   const ym = mesHoy();
   const t = totales(movsMes(ym));
-  const pendiente = pendientesMes(ym).reduce((s, p) => s + p.monto, 0);
+  const pendiente = pendientesMes(ym, false).reduce((s, p) => s + p.monto, 0);
   const metas = S.metas.reduce((s, m) => s + guardadoEnMes(m, ym), 0);
   return { libre: t.saldo - pendiente - metas, pendiente, metas };
 }
@@ -835,12 +848,14 @@ function hastaPago() {
   const inicio = recibidos.length ? recibidos.reduce((f, p) => (fechaEfectiva(p) > f ? fechaEfectiva(p) : f), '') : mesHoy() + '-01';
   const limite = prox ? sumarDias(prox.fecha, -1) : hoy;
   const oblig = [];
-  for (let ym = mesHoy(); ym + '-01' <= limite; ym = sumarMeses(ym, 1)) oblig.push(...pendientesMes(ym).filter(p => p.fecha <= limite));
+  // Con cuentas se parte de la plata que hay en ellas; sin cuentas, de lo recibido desde el último pago.
+  const conCuentas = cuentasParaGastar().length > 0;
+  for (let ym = mesHoy(); ym + '-01' <= limite; ym = sumarMeses(ym, 1)) oblig.push(...pendientesMes(ym, conCuentas).filter(p => p.fecha <= limite));
   const t = totales(movsEntre(inicio, hoy));
   const metas = S.metas.reduce((s, m) => s + (m.aportes || []).filter(a => !a.inicial && a.fecha >= inicio && a.fecha <= hoy).reduce((x, a) => x + (a.tipo === 'retiro' ? -a.monto : a.monto), 0), 0);
-  const base = t.ing - t.gas - metas;
+  const base = conCuentas ? disponible() : t.ing - t.gas - metas;
   const totalOblig = oblig.reduce((s, p) => s + p.monto, 0);
-  return { prox, atrasados, inicio, base, metas, oblig, totalOblig, libre: base - totalOblig, dias: prox ? diasEntre(hoy, prox.fecha) : 0 };
+  return { prox, atrasados, inicio, base, metas, conCuentas, oblig, totalOblig, libre: base - totalOblig, dias: prox ? diasEntre(hoy, prox.fecha) : 0 };
 }
 // Debajo de la tarjeta de saldo: invitación a agregar el salario, «¿ya te llegó?», «hoy te pagan»
 // y la lista de lo que vence antes del próximo pago.
@@ -885,13 +900,14 @@ function abrirDetallePago() {
         <div class="estado-deuda">${hp.libre > 0 ? `Unos ${cifra(hp.libre / hp.dias)} por día durante ${hp.dias} ${hp.dias === 1 ? 'día' : 'días'}` : 'No alcanza para lo que vence antes del pago'}</div></div>
       <p class="texto-ayuda" style="margin:0">Próximo pago: «${esc(hp.prox.f.nombre)}», el ${fechaLarga(hp.prox.fecha).toLowerCase()} (${enDias(hp.dias)}).</p>
       <div class="datos-caja">
+        ${hp.conCuentas ? cuentasParaGastar().map(c => fila('En ' + esc(c.nombre), saldoCuenta(c), '')).join('') : `
         ${fila('Recibiste desde el ' + fechaCorta(hp.inicio), t.ing, '+')}
         ${fila('Gastaste desde entonces', t.gas, '-')}
-        ${hp.metas ? fila('Guardaste en metas', hp.metas, hp.metas > 0 ? '-' : '+') : ''}
+        ${hp.metas ? fila('Guardaste en metas', hp.metas, hp.metas > 0 ? '-' : '+') : ''}`}
         ${hp.oblig.map(o => fila(esc(o.nombre) + ' · ' + (o.fecha < hoyISO() ? 'vencido' : fechaCorta(o.fecha)), o.monto, '-')).join('')}
         <div class="fila-dato"><span><b style="color:var(--tinta)">Te queda</b></span><b>${cifra(hp.libre)}</b></div>
       </div>
-      <p class="texto-ayuda" style="margin:0">Cuenta lo que te queda del último pago, menos lo que vence antes del siguiente. Así ves cuánto puedes gastar cada día sin quedarte corto.</p>
+      <p class="texto-ayuda" style="margin:0">${hp.conCuentas ? 'Cuenta la plata que tienes en tus cuentas (sin tarjetas ni cuentas de ahorro), menos lo que vence antes del próximo pago.' : 'Cuenta lo que te queda del último pago, menos lo que vence antes del siguiente.'} Así ves cuánto puedes gastar cada día sin quedarte corto.</p>
       <button class="btn sec ancho" type="button" data-a="irIngresos">${ic('calendario', 'p')} Ver mis ingresos fijos</button>
     </div>`);
 }
@@ -949,7 +965,7 @@ function abrirCobroIngFijo(id) {
   // Si el pago llega muy tarde, la fecha de hoy caería en el siguiente pago: se propone la fecha esperada.
   const e = estadoIngFijo(f), obj = e.atrasado || e.prox, hoy = hoyISO();
   const fecha = !obj || (hoy >= obj.ini && hoy <= obj.fin) ? hoy : obj.fecha;
-  F = { id: null, tipo: 'ingreso', monto: f.monto, fecha, categoriaId: f.categoriaId, nota: f.nombre, fijoId: f.id };
+  F = { id: null, tipo: 'ingreso', monto: f.monto, fecha, categoriaId: f.categoriaId, nota: f.nombre, fijoId: f.id, cuentaId: cuentaPorDefecto(true) };
   pintarFormMov();
 }
 async function marcarPago(id, fecha, on) {
@@ -1069,7 +1085,7 @@ function abrirFijo(id) {
 function abrirPagoFijo(id) {
   const f = S.fijos.find(x => x.id === id);
   if (!f) return;
-  F = { id: null, tipo: 'gasto', monto: f.monto, fecha: hoyISO(), categoriaId: f.categoriaId, nota: f.nombre, fijoId: f.id };
+  F = { id: null, tipo: 'gasto', monto: f.monto, fecha: hoyISO(), categoriaId: f.categoriaId, nota: f.nombre, fijoId: f.id, cuentaId: cuentaPorDefecto() };
   pintarFormMov();
 }
 let FF = null;
@@ -1576,7 +1592,8 @@ function abrirFormAporte(deudaId, aporteId, montoInicial, desdeInicio) {
       <label class="campo"><span>Fecha</span><input id="a-fecha" class="entrada" type="date" value="${FA.fecha}"></label>
       <label class="campo"><span>Nota (opcional)</span><input id="a-nota" class="entrada" type="text" maxlength="80" placeholder="Ej.: cuota de ${nomMes}" value="${esc(FA.nota)}"></label>
       ${a ? (a.movId ? '<p class="texto-ayuda" style="margin:0">Este aporte también está en tus gastos; se actualizará allá.</p>' : '')
-        : `<label class="casilla"><input id="a-gasto" type="checkbox" checked><span><b>Registrarlo también como gasto</b>Se suma a tus gastos del mes en la categoría «${esc(cat ? cat.nombre : 'Deudas')}».</span></label>`}
+        : `<label class="casilla"><input id="a-gasto" type="checkbox" checked><span><b>Registrarlo también como gasto</b>Se suma a tus gastos del mes en la categoría «${esc(cat ? cat.nombre : 'Deudas')}».</span></label>
+          ${S.cuentas.length ? `<div class="campo"><span>¿Con qué pagaste?</span>${chipsCuentas('aporte', cuentaPorDefecto())}</div>` : ''}`}
       <div class="error" id="f-error"></div>
       <div class="acciones">
         ${a ? `<button class="btn peligro" type="button" data-a="eliminarAporte">${ic('basura', 'p')} Eliminar</button>` : ''}
@@ -1599,6 +1616,7 @@ async function guardarAporte() {
   if (!FA.id && $('#a-gasto')?.checked) {
     const cat = await asegurarCatDeudas();
     const m = { id: nuevoId(), tipo: 'gasto', monto, fecha, categoriaId: cat.id, nota: notaAporte(d, nota), creado: Date.now(), deudaId: d.id };
+    if (cuentaDe(SEL.aporte)) m.cuentaId = SEL.aporte;
     await DB.poner('movimientos', m);
     S.movs.push(m);
     ap.movId = m.id;
@@ -1631,6 +1649,345 @@ async function eliminarAporte() {
   render();
   abrirDeuda(d2.id);
   aviso('Aporte eliminado');
+}
+
+/* ================= Cuentas (efectivo, Nequi, banco, tarjeta de crédito) ================= */
+// El saldo de una cuenta = saldo inicial + ingresos − gastos registrados en ella + transferencias
+// + ajustes de cuadre − préstamos dados + devoluciones recibidas. Los movimientos sin cuenta no cuentan.
+const TIPOS_CUENTA = {
+  efectivo: { nombre: 'Efectivo', icono: 'billetera', color: '#008a17', ejemplo: 'Ej.: efectivo, billetera' },
+  digital: { nombre: 'Nequi, Daviplata…', corto: 'Billetera digital', icono: 'celular', color: '#6a4ce2', ejemplo: 'Ej.: Nequi, Daviplata' },
+  banco: { nombre: 'Cuenta de banco', icono: 'banco', color: '#257de0', ejemplo: 'Ej.: Bancolombia ahorros' },
+  credito: { nombre: 'Tarjeta de crédito', icono: 'tarjeta', color: '#ec4647', ejemplo: 'Ej.: tarjeta Visa' },
+};
+const tipoCuenta = c => TIPOS_CUENTA[c.tipo] || TIPOS_CUENTA.efectivo;
+const cuentaDe = id => (id && S.cuentas.find(c => c.id === id)) || null;
+const cuentasOrden = () => S.cuentas.slice().sort((a, b) => (a.orden ?? 0) - (b.orden ?? 0) || (a.creado || 0) - (b.creado || 0));
+const burbujaCuenta = (c, g) => burbuja({ color: tipoCuenta(c).color, icono: tipoCuenta(c).icono }, g);
+const esCredito = c => c.tipo === 'credito';
+const guardarCuentas = () => guardarAjuste('cuentas', S.cuentas);
+const guardarTransf = () => guardarAjuste('transferencias', S.transf);
+function cuentaPorDefecto(sinCredito) {
+  const lista = cuentasOrden().filter(c => !sinCredito || !esCredito(c));
+  const usual = lista.find(c => c.id === S.aj.cuentaUsual);
+  return (usual || lista.find(c => !esCredito(c) && !c.ahorro) || lista[0] || {}).id || '';
+}
+function saldoCuenta(c, hasta) {
+  const ok = f => !hasta || f <= hasta;
+  let s = c.saldoInicial || 0;
+  for (const m of S.movs) if (m.cuentaId === c.id && ok(m.fecha)) s += m.tipo === 'ingreso' ? m.monto : -m.monto;
+  for (const t of S.transf) { if (!ok(t.fecha)) continue; if (t.hacia === c.id) s += t.monto; if (t.desde === c.id) s -= t.monto; }
+  for (const a of c.ajustes || []) if (ok(a.fecha)) s += a.monto;
+  for (const p of S.prestamos) {
+    if (p.cuentaId === c.id && ok(p.fecha)) s -= p.monto;
+    for (const co of p.cobros || []) if (co.cuentaId === c.id && ok(co.fecha)) s += co.monto;
+  }
+  return s;
+}
+// Plata disponible para gastar: cuentas que no son tarjetas ni ahorros.
+const cuentasParaGastar = () => cuentasOrden().filter(c => !esCredito(c) && !c.ahorro);
+const disponible = () => cuentasParaGastar().reduce((s, c) => s + saldoCuenta(c), 0);
+const fechaDia = (ym, dia) => ym + '-' + dos(Math.min(dia, diasDelMes(ym)));
+// Tarjeta de crédito: cupo usado, último corte, fecha de pago y lo que hay que pagar de ese corte.
+function estadoTarjeta(c) {
+  if (!esCredito(c)) return null;
+  const hoy = hoyISO(), usado = Math.max(0, -saldoCuenta(c));
+  const e = { usado, disponible: c.cupo ? c.cupo - usado : null };
+  if (!c.diaCorte || !c.diaPago) return e;
+  let corte = fechaDia(mesHoy(), c.diaCorte);
+  if (corte > hoy) corte = fechaDia(sumarMeses(mesHoy(), -1), c.diaCorte);
+  let pago = fechaDia(corte.slice(0, 7), c.diaPago);
+  if (pago <= corte) pago = fechaDia(sumarMeses(corte.slice(0, 7), 1), c.diaPago);
+  const alCorte = Math.max(0, -saldoCuenta(c, corte));
+  const pagado = S.transf.filter(t => t.hacia === c.id && t.fecha > corte).reduce((s, t) => s + t.monto, 0);
+  const porPagar = Math.max(0, alCorte - pagado);
+  return { ...e, corte, pago, proxCorte: fechaDia(sumarMeses(corte.slice(0, 7), 1), c.diaCorte), alCorte, pagado, porPagar, nuevo: Math.max(0, usado - porPagar) };
+}
+// Pagos de tarjeta que vencen en un mes (para «Por pagar» y el próximo pago).
+function pagosTarjeta(ym) {
+  return S.cuentas.map(c => ({ c, e: estadoTarjeta(c) })).filter(x => x.e && x.e.porPagar > 0 && x.e.pago.startsWith(ym))
+    .map(({ c, e }) => ({ clase: 'tarjeta', id: c.id, nombre: c.nombre, detalle: 'Pago de tarjeta', monto: e.porPagar, fecha: e.pago, burbuja: burbujaCuenta(c), ver: 'verCuenta', pagar: 'pagarTarjeta' }));
+}
+
+// Selector de cuenta en los formularios (chips). La elección queda en SEL[grupo].
+const SEL = {};
+function chipsCuentas(g, sel, op = {}) {
+  const lista = cuentasOrden().filter(c => !op.sinCredito || !esCredito(c));
+  if (!lista.length) return '';
+  SEL[g] = lista.some(c => c.id === sel) ? sel : '';
+  return `<div class="chips chips-cuenta">${lista.map(c => `<button class="chip ${SEL[g] === c.id ? 'on' : ''}" type="button" data-a="elegirCuenta" data-g="${g}" data-id="${c.id}">${ic(tipoCuenta(c).icono, 'p')} ${esc(c.nombre)}</button>`).join('')}
+    ${op.ninguna ? `<button class="chip ${!SEL[g] ? 'on' : ''}" type="button" data-a="elegirCuenta" data-g="${g}" data-id="">${op.ninguna}</button>` : ''}</div>`;
+}
+
+function filaCuenta(c, cifra) {
+  const e = estadoTarjeta(c);
+  let t2, monto;
+  if (e) {
+    t2 = e.porPagar ? `Pagar ${cifra(e.porPagar)} · ${textoFecha(e.pago).toLowerCase()}` : e.disponible !== null ? `Disponible ${cifra(e.disponible)}` : 'Tarjeta de crédito';
+    monto = e.usado ? '-' + cifra(e.usado) : cifra(0);
+  } else {
+    const s = saldoCuenta(c);
+    t2 = c.ahorro ? 'Plata ahorrada' : tipoCuenta(c).corto || tipoCuenta(c).nombre;
+    monto = cifra(s);
+  }
+  const vencido = e && e.porPagar && e.pago < hoyISO();
+  return `<button class="opcion" type="button" data-a="verCuenta" data-id="${c.id}">${burbujaCuenta(c)}
+    <span class="txt"><div class="t1">${esc(c.nombre)}</div><div class="t2 ${vencido ? 'vencido' : ''}">${vencido ? ic('alerta', 'p') + ' ' : ''}${t2}</div></span>
+    <span class="monto ${!e && saldoCuenta(c) < 0 ? 'neg' : ''}">${monto}</span></button>`;
+}
+function htmlCuentas(cifra) {
+  if (!S.cuentas.length) {
+    if (S.aj.ocultarInvitCuentas || S.movs.length < 5 || (!S.ingFijos.length && !S.aj.ocultarInvitPago)) return '';
+    return `<section class="tarjeta invita">${ic('billetera')}<div style="flex:1"><b>Lleva tus cuentas</b>
+      Agrega tu efectivo, Nequi, banco o tarjeta de crédito y verás cuánto tienes en cada una. Cada gasto se descuenta de la cuenta que elijas.
+      <div class="botones"><button class="btn prim chico" type="button" data-a="nuevaCuenta">${ic('mas', 'p')} Agregar una cuenta</button>
+      <button class="enlace" type="button" data-a="ocultarInvitCuentas">Ahora no</button></div></div></section>`;
+  }
+  const lista = cuentasOrden();
+  const total = lista.filter(c => !esCredito(c)).reduce((s, c) => s + saldoCuenta(c), 0);
+  const deuda = lista.filter(esCredito).reduce((s, c) => s + estadoTarjeta(c).usado, 0);
+  return `<section class="tarjeta"><h2>Tus cuentas ${lista.length > 1 ? `<button class="enlace" type="button" data-a="transferir">${ic('flechas', 'p')} Transferir</button>` : ''}</h2>
+    ${lista.map(c => filaCuenta(c, cifra)).join('')}
+    <div class="linea-total"><span>Tienes en total</span><b>${cifra(total)}</b></div>
+    ${deuda ? `<div class="linea-total" style="border-top:0;margin-top:0;padding-top:4px"><span>Debes en tarjetas</span><b>${cifra(deuda)}</b></div>` : ''}
+  </section>`;
+}
+function filaTransf(t, cid) {
+  const entra = t.hacia === cid;
+  const otra = cuentaDe(entra ? t.desde : t.hacia);
+  return `<li><button class="mov" type="button" data-a="editarTransf" data-id="${t.id}">
+    <span class="burbuja" style="background:var(--fondo);color:var(--tinta)">${ic('flechas')}</span>
+    <span class="txt"><div class="t1">${entra ? 'Desde' : 'A'} ${esc(otra ? otra.nombre : 'otra cuenta')}</div><div class="t2">${esc([fechaCorta(t.fecha), t.nota || 'Transferencia'].join(' · '))}</div></span>
+    <span class="monto ${entra ? 'ing' : ''}">${entra ? '+' : '-'}${pesos(t.monto)}</span></button></li>`;
+}
+function historialCuenta(c) {
+  const it = [];
+  S.movs.filter(m => m.cuentaId === c.id).forEach(m => it.push({ f: m.fecha, k: m.creado || 0, h: filaMov(m, true) }));
+  S.transf.filter(t => t.desde === c.id || t.hacia === c.id).forEach(t => it.push({ f: t.fecha, k: t.creado || 0, h: filaTransf(t, c.id) }));
+  (c.ajustes || []).forEach(a => it.push({ f: a.fecha, k: a.creado || 0, h: `<li><button class="mov" type="button" data-a="quitarAjuste" data-id="${c.id}" data-ap="${a.id}">
+    <span class="burbuja" style="background:var(--fondo);color:var(--tinta)">${ic('balanza')}</span>
+    <span class="txt"><div class="t1">Ajuste al cuadrar</div><div class="t2">${fechaCorta(a.fecha)} · no cuenta como gasto ni ingreso</div></span>
+    <span class="monto ${a.monto > 0 ? 'ing' : ''}">${a.monto > 0 ? '+' : '-'}${pesos(Math.abs(a.monto))}</span></button></li>` }));
+  for (const p of S.prestamos) {
+    const fila = (monto, fecha, txt, entra) => `<li><button class="mov" type="button" data-a="verPrestamo" data-id="${p.id}">${BURBUJA_PRESTAMO(entra)}
+      <span class="txt"><div class="t1">${txt}</div><div class="t2">${fechaCorta(fecha)}</div></span><span class="monto ${entra ? 'ing' : ''}">${entra ? '+' : '-'}${pesos(monto)}</span></button></li>`;
+    if (p.cuentaId === c.id) it.push({ f: p.fecha, k: p.creado || 0, h: fila(p.monto, p.fecha, 'Préstamo a ' + esc(p.nombre), false) });
+    (p.cobros || []).filter(co => co.cuentaId === c.id).forEach(co => it.push({ f: co.fecha, k: co.creado || 0, h: fila(co.monto, co.fecha, esc(p.nombre) + ' te devolvió', true) }));
+  }
+  return it.sort((a, b) => b.f.localeCompare(a.f) || b.k - a.k);
+}
+function abrirCuenta(id) {
+  const c = cuentaDe(id);
+  if (!c) { cerrarHoja(); return; }
+  const e = estadoTarjeta(c), s = saldoCuenta(c), hist = historialCuenta(c);
+  let bloque;
+  if (e) {
+    const p = c.cupo ? Math.min(1, e.usado / c.cupo) : 0;
+    bloque = `<div class="saldo"><div class="etq">Debes</div><div class="cifra" style="margin-bottom:8px">${pesos(e.usado)}</div>
+      ${c.cupo ? `<div class="pista" style="margin:0 0 6px"><span class="${p >= 0.9 ? 'pasado' : p >= 0.7 ? 'medio' : ''}" style="width:${p * 100}%"></span></div>
+        <div class="estado-deuda">Usaste ${Math.round(p * 100)} % del cupo de ${pesos(c.cupo)} · disponible ${pesos(e.disponible)}</div>` : ''}</div>
+      ${e.corte ? `<div class="datos-caja">
+        <div class="fila-dato"><span>Último corte</span><b>${fechaCorta(e.corte)}</b></div>
+        <div class="fila-dato"><span>Para pagar</span><b class="${e.porPagar && e.pago < hoyISO() ? 'vencido' : e.porPagar ? '' : 'ok'}">${e.porPagar ? `${pesos(e.porPagar)} · ${textoFecha(e.pago).toLowerCase()}` : ic('check', 'p') + ' Nada pendiente'}</b></div>
+        <div class="fila-dato"><span>Compras desde el corte</span><b>${pesos(e.nuevo)}</b></div>
+        <div class="fila-dato"><span>Próximo corte</span><b>${fechaCorta(e.proxCorte)}</b></div>
+      </div>` : '<p class="texto-ayuda" style="margin:0">Edita la tarjeta y pon el día de corte y de pago para saber cuánto pagar y cuándo.</p>'}
+      ${e.porPagar ? `<button class="btn prim ancho" type="button" data-a="pagarTarjeta" data-id="${c.id}">${ic('check', 'p')} Pagar tarjeta: ${pesos(e.porPagar)}</button>` : ''}`;
+  } else {
+    bloque = `<div class="saldo"><div class="etq">Saldo${c.ahorro ? ' (plata ahorrada)' : ''}</div><div class="cifra ${s < 0 ? 'neg' : ''}" style="margin-bottom:4px">${pesos(s)}</div>
+      <div class="estado-deuda">${c.cuadrado ? `Cuadrada el ${fechaCorta(c.cuadrado)}` : tipoCuenta(c).nombre}</div></div>`;
+  }
+  abrirHoja(`<div class="agarre"></div>
+    <div class="hoja-cab"><h2 style="display:flex;align-items:center;gap:10px">${burbujaCuenta(c)} ${esc(c.nombre)}</h2>
+      <button class="btn-icono" type="button" data-a="cerrar" aria-label="Cerrar">${ic('cerrar')}</button></div>
+    <div class="hoja-cuerpo">
+      ${bloque}
+      <div class="acciones">
+        <button class="btn sec" type="button" data-a="cuadrar" data-id="${c.id}">${ic('balanza', 'p')} Cuadrar</button>
+        ${S.cuentas.length > 1 ? `<button class="btn sec" type="button" data-a="transferir" data-id="${c.id}">${ic('flechas', 'p')} Transferir</button>` : ''}
+      </div>
+      <div class="campo"><span>Movimientos de esta cuenta</span>
+        ${hist.length ? `<ul class="lista">${hist.slice(0, 30).map(x => x.h).join('')}</ul>` : '<p class="texto-ayuda" style="margin:0">Aún no hay movimientos en esta cuenta. Al registrar un gasto o ingreso, elige esta cuenta.</p>'}</div>
+      <div class="acciones">
+        <button class="btn sec" type="button" data-a="editarCuenta" data-id="${c.id}">${ic('lapiz', 'p')} Editar</button>
+        <button class="btn peligro" type="button" data-a="eliminarCuenta" data-id="${c.id}">${ic('basura', 'p')} Eliminar</button>
+      </div>
+    </div>`);
+}
+let FCu = null;
+function abrirFormCuenta(c) {
+  FCu = c ? { ...c } : { id: null, nombre: '', tipo: 'efectivo', saldoInicial: 0, ahorro: false, cupo: 0, diaCorte: 0, diaPago: 0, ajustes: [] };
+  FCu.valor = FCu.valor ?? Math.abs(FCu.saldoInicial || 0);
+  pintarFormCuenta();
+  if (!FCu.id) $('#cu-nombre').focus();
+}
+function pintarFormCuenta() {
+  const cred = FCu.tipo === 'credito';
+  const dias = sel => `<option value="0">Elige el día</option>` + Array.from({ length: 31 }, (_, i) => i + 1).map(n => `<option value="${n}" ${sel === n ? 'selected' : ''}>Día ${n}</option>`).join('');
+  abrirHoja(`<div class="agarre"></div>
+    <div class="hoja-cab"><h2>${FCu.id ? 'Editar cuenta' : 'Nueva cuenta'}</h2>
+      <button class="btn-icono" type="button" data-a="${FCu.id ? 'verCuenta' : 'cerrar'}" data-id="${FCu.id || ''}" aria-label="Cerrar">${ic('cerrar')}</button></div>
+    <div class="hoja-cuerpo">
+      <div class="campo"><span>Tipo de cuenta</span><div class="rejilla-cat">${Object.entries(TIPOS_CUENTA).map(([k, t]) =>
+        `<button type="button" class="opc-cat ${FCu.tipo === k ? 'on' : ''}" data-a="cuTipo" data-v="${k}">${burbuja({ color: t.color, icono: t.icono })}<span>${t.nombre}</span></button>`).join('')}</div></div>
+      <label class="campo"><span>Nombre</span><input id="cu-nombre" class="entrada" type="text" maxlength="30" placeholder="${tipoCuenta(FCu).ejemplo}" value="${esc(FCu.nombre)}"></label>
+      ${FCu.id ? '<p class="texto-ayuda" style="margin:0">Para corregir el saldo usa «Cuadrar» en la cuenta.</p>'
+        : `<label class="campo"><span>${cred ? '¿Cuánto debes hoy en la tarjeta?' : '¿Cuánto tienes hoy en esta cuenta?'}</span><input id="cu-valor" class="entrada monto" type="text" inputmode="numeric" autocomplete="off" placeholder="$0" data-in="monto" value="${FCu.valor ? '$' + miles(FCu.valor) : ''}"></label>`}
+      ${cred ? `<label class="campo"><span>Cupo total (opcional)</span><input id="cu-cupo" class="entrada" type="text" inputmode="numeric" autocomplete="off" placeholder="$0" data-in="monto" value="${FCu.cupo ? '$' + miles(FCu.cupo) : ''}"></label>
+        <div class="dos"><label class="campo"><span>Día de corte</span><select id="cu-corte" class="entrada">${dias(FCu.diaCorte)}</select></label>
+        <label class="campo"><span>Día de pago</span><select id="cu-pago" class="entrada">${dias(FCu.diaPago)}</select></label></div>
+        <p class="texto-ayuda" style="margin:-8px 0 0">Las compras con la tarjeta son gastos. Pagar la tarjeta es una transferencia desde otra cuenta, así no se cuenta dos veces.</p>`
+        : `<label class="casilla"><input id="cu-ahorro" type="checkbox" ${FCu.ahorro ? 'checked' : ''}><span><b>Es plata ahorrada</b>No se cuenta como plata disponible para gastar.</span></label>`}
+      <div class="error" id="f-error"></div>
+      <button class="btn prim ancho" type="button" data-a="guardarCuenta">${ic('check', 'p')} Guardar</button>
+    </div>`);
+}
+function leerFormCuenta() {
+  FCu.nombre = ($('#cu-nombre')?.value || '').trim();
+  if ($('#cu-valor')) FCu.valor = Number($('#cu-valor').value.replace(/\D/g, '')) || 0;
+  if ($('#cu-cupo')) FCu.cupo = Number($('#cu-cupo').value.replace(/\D/g, '')) || 0;
+  if ($('#cu-corte')) FCu.diaCorte = Number($('#cu-corte').value) || 0;
+  if ($('#cu-pago')) FCu.diaPago = Number($('#cu-pago').value) || 0;
+  if ($('#cu-ahorro')) FCu.ahorro = $('#cu-ahorro').checked;
+}
+async function guardarCuenta() {
+  leerFormCuenta();
+  const err = $('#f-error');
+  if (!FCu.nombre) { err.textContent = 'Escribe el nombre de la cuenta.'; return; }
+  if (S.cuentas.some(c => c.id !== FCu.id && normal(c.nombre) === normal(FCu.nombre))) { err.textContent = 'Ya tienes una cuenta con ese nombre.'; return; }
+  const cred = FCu.tipo === 'credito';
+  if (cred && (!FCu.diaCorte !== !FCu.diaPago)) { err.textContent = 'Elige el día de corte y el día de pago (o ninguno).'; return; }
+  const c = {
+    id: FCu.id || nuevoId(), nombre: FCu.nombre, tipo: FCu.tipo, creado: FCu.creado || Date.now(), orden: FCu.orden ?? S.cuentas.length,
+    saldoInicial: FCu.id ? FCu.saldoInicial : (cred ? -FCu.valor : FCu.valor), ajustes: FCu.ajustes || [], ...(FCu.cuadrado ? { cuadrado: FCu.cuadrado } : {}),
+    ...(cred ? { cupo: FCu.cupo, diaCorte: FCu.diaCorte, diaPago: FCu.diaPago } : { ahorro: !!FCu.ahorro }),
+  };
+  const i = S.cuentas.findIndex(x => x.id === c.id);
+  if (i >= 0) S.cuentas[i] = c; else S.cuentas.push(c);
+  await guardarCuentas();
+  if (!S.aj.cuentaUsual || !cuentaDe(S.aj.cuentaUsual)) await guardarAjuste('cuentaUsual', cuentaPorDefecto());
+  render();
+  if (FCu.id) { abrirCuenta(c.id); aviso('Cuenta actualizada'); } else { cerrarHoja(); aviso('Cuenta agregada'); }
+}
+async function eliminarCuenta(id) {
+  const c = cuentaDe(id);
+  const n = S.movs.filter(m => m.cuentaId === id).length, nt = S.transf.filter(t => t.desde === id || t.hacia === id).length;
+  const ok = await confirmar({
+    titulo: `¿Eliminar «${esc(c.nombre)}»?`,
+    texto: `${n ? `Tus ${n} ${n === 1 ? 'movimiento se conserva' : 'movimientos se conservan'} (quedan sin cuenta). ` : ''}${nt ? `Se borrarán ${nt} ${nt === 1 ? 'transferencia' : 'transferencias'} de esta cuenta. ` : ''}No se puede deshacer.`,
+    boton: 'Eliminar', peligro: true,
+  });
+  if (!ok) { abrirCuenta(id); return; }
+  S.cuentas = S.cuentas.filter(x => x.id !== id);
+  S.transf = S.transf.filter(t => t.desde !== id && t.hacia !== id);
+  await guardarCuentas();
+  await guardarTransf();
+  if (S.f.cuenta === id) S.f.cuenta = '';
+  render();
+  aviso('Cuenta eliminada');
+}
+// Cuadre: comparar el saldo de la app con el saldo real y ajustar la diferencia.
+let CU = null;
+function abrirCuadre(id) {
+  const c = cuentaDe(id);
+  if (!c) return;
+  const cred = esCredito(c), s = saldoCuenta(c);
+  CU = { id, app: s };
+  abrirHoja(`<div class="agarre"></div>
+    <div class="hoja-cab"><h2>Cuadrar «${esc(c.nombre)}»</h2>
+      <button class="btn-icono" type="button" data-a="verCuenta" data-id="${c.id}" aria-label="Volver">${ic('cerrar')}</button></div>
+    <div class="hoja-cuerpo">
+      <p class="texto-ayuda" style="margin:0">Según la app ${cred ? 'debes' : 'tienes'} <b>${pesos(cred ? Math.max(0, -s) : s)}</b>. Revisa ${cred ? 'el extracto o la app del banco' : c.tipo === 'efectivo' ? 'tu billetera' : 'la app de tu banco'} y escribe el valor real.</p>
+      <label class="campo"><span>¿Cuánto ${cred ? 'debes' : 'tienes'} de verdad?</span><input id="cu-real" class="entrada monto" type="text" inputmode="numeric" autocomplete="off" placeholder="$0" data-in="monto"></label>
+      <p class="estado-deuda" id="cu-dif" style="margin:0"></p>
+      <label class="casilla"><input id="cu-mov" type="checkbox"><span><b>Anotar la diferencia como gasto o ingreso</b>Úsalo si fue un gasto o ingreso que se te olvidó registrar. Si no, solo se corrige el saldo y tus estadísticas no cambian.</span></label>
+      <div class="error" id="f-error"></div>
+      <button class="btn prim ancho" type="button" data-a="guardarCuadre">${ic('check', 'p')} Cuadrar</button>
+    </div>`);
+  $('#cu-real').focus();
+}
+function difCuadre() {
+  const c = cuentaDe(CU.id), v = Number(($('#cu-real')?.value || '').replace(/\D/g, '')) || 0;
+  return (esCredito(c) ? -v : v) - CU.app;
+}
+function mostrarDifCuadre() {
+  if (!$('#cu-real').value) { $('#cu-dif').textContent = ''; return; }
+  const d = difCuadre();
+  $('#cu-dif').textContent = d === 0 ? 'Está cuadrada: no hay diferencia.' : d < 0 ? `Hay ${pesos(-d)} menos de lo que dice la app.` : `Hay ${pesos(d)} más de lo que dice la app.`;
+}
+async function guardarCuadre() {
+  const c = cuentaDe(CU.id), err = $('#f-error');
+  if (!$('#cu-real').value) { err.textContent = 'Escribe el valor real.'; return; }
+  const d = difCuadre(), hoy = hoyISO();
+  if (d !== 0) {
+    if ($('#cu-mov').checked) {
+      const tipo = d < 0 ? 'gasto' : 'ingreso';
+      const cat = catsDe(tipo).find(x => /^otros/i.test(x.nombre)) || catsDe(tipo).slice(-1)[0];
+      const m = { id: nuevoId(), tipo, monto: Math.abs(d), fecha: hoy, categoriaId: cat ? cat.id : '', nota: 'Diferencia al cuadrar ' + c.nombre, creado: Date.now(), cuentaId: c.id };
+      await DB.poner('movimientos', m);
+      S.movs.push(m);
+      ordenarMovs();
+    } else {
+      c.ajustes = [...(c.ajustes || []), { id: nuevoId(), fecha: hoy, monto: d, nota: 'Cuadre', creado: Date.now() }];
+    }
+  }
+  S.cuentas = S.cuentas.map(x => (x.id === c.id ? { ...c, cuadrado: hoy } : x));
+  await guardarCuentas();
+  render();
+  abrirCuenta(c.id);
+  aviso(d === 0 ? 'Tu cuenta está cuadrada' : 'Cuenta cuadrada');
+}
+async function quitarAjuste(cid, aid) {
+  const c = cuentaDe(cid), a = (c.ajustes || []).find(x => x.id === aid);
+  if (!a) return;
+  const ok = await confirmar({ titulo: '¿Quitar este ajuste?', texto: `El ajuste de ${a.monto > 0 ? '+' : '-'}${pesos(a.monto)} del ${fechaCorta(a.fecha)}. El saldo de la cuenta volverá a cambiar.`, boton: 'Quitar', peligro: true });
+  if (ok) {
+    S.cuentas = S.cuentas.map(x => (x.id === cid ? { ...x, ajustes: x.ajustes.filter(y => y.id !== aid) } : x));
+    await guardarCuentas();
+    render();
+  }
+  abrirCuenta(cid);
+}
+function abrirTransferencia(desdeId, hastaId, monto, nota) {
+  const otras = cuentasOrden();
+  const desde = desdeId || cuentaPorDefecto(true);
+  const hacia = hastaId || (otras.find(c => c.id !== desde) || {}).id || '';
+  F = { id: null, tipo: 'transferencia', monto: monto || 0, fecha: hoyISO(), nota: nota || '', desde, hacia };
+  pintarFormMov();
+  if (!monto) $('#f-monto')?.focus();
+}
+function pagarTarjeta(id) {
+  const c = cuentaDe(id), e = c && estadoTarjeta(c);
+  if (!e) return;
+  // Sale de la cuenta usual si alcanza; si no, de la que tenga más plata.
+  const usual = cuentaDe(cuentaPorDefecto(true));
+  const libres = cuentasOrden().filter(x => !esCredito(x) && !x.ahorro);
+  const desde = usual && !esCredito(usual) && saldoCuenta(usual) >= e.porPagar ? usual
+    : libres.reduce((m, x) => (!m || saldoCuenta(x) > saldoCuenta(m) ? x : m), null);
+  abrirTransferencia(desde ? desde.id : '', c.id, e.porPagar, 'Pago de ' + c.nombre);
+}
+async function guardarTransferencia() {
+  const err = $('#f-error');
+  if (!F.monto) { err.textContent = 'Escribe el monto.'; $('#f-monto').focus(); return; }
+  if (!F.desde || !F.hacia) { err.textContent = 'Elige de qué cuenta sale y a cuál llega.'; return; }
+  if (F.desde === F.hacia) { err.textContent = 'Elige dos cuentas distintas.'; return; }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(F.fecha)) { err.textContent = 'Elige una fecha válida.'; return; }
+  const t = { id: F.id || nuevoId(), desde: F.desde, hacia: F.hacia, monto: F.monto, fecha: F.fecha, nota: F.nota, creado: F.creado || Date.now() };
+  const i = S.transf.findIndex(x => x.id === t.id);
+  if (i >= 0) S.transf[i] = t; else S.transf.push(t);
+  await guardarTransf();
+  cerrarHoja();
+  render();
+  aviso(F.id ? 'Transferencia actualizada' : 'Transferencia guardada');
+}
+async function eliminarTransferencia() {
+  const t = S.transf.find(x => x.id === F.id);
+  const ok = await confirmar({ titulo: '¿Eliminar esta transferencia?', texto: `${pesos(t.monto)} de ${esc(cuentaDe(t.desde)?.nombre || 'otra cuenta')} a ${esc(cuentaDe(t.hacia)?.nombre || 'otra cuenta')}. No se puede deshacer.`, boton: 'Eliminar', peligro: true });
+  if (!ok) { abrirFormMov({ ...t, tipo: 'transferencia' }); return; }
+  S.transf = S.transf.filter(x => x.id !== t.id);
+  await guardarTransf();
+  render();
+  aviso('Transferencia eliminada');
 }
 
 /* ================= Me deben (plata que prestaste) ================= */
@@ -1729,6 +2086,7 @@ function abrirFormPrestamo(p) {
         <label class="campo"><span>Fecha del préstamo</span><input id="p-fecha" class="entrada" type="date" value="${FP.fecha}"></label>
         <label class="campo"><span>¿Cuándo te paga?</span><input id="p-vence" class="entrada" type="date" value="${FP.vence || ''}"></label>
       </div>
+      ${S.cuentas.length ? `<div class="campo"><span>¿De qué cuenta salió la plata?</span>${chipsCuentas('prest', FP.id ? FP.cuentaId : cuentaPorDefecto(true), { ninguna: 'Ninguna', sinCredito: true })}</div>` : ''}
       <label class="campo"><span>Nota (opcional)</span><input id="p-nota" class="entrada" type="text" maxlength="120" placeholder="Ej.: para el arreglo de la moto" value="${esc(FP.nota)}"></label>
       <p class="texto-ayuda" style="margin:0">La fecha de pago es opcional. Prestar plata y recibirla de vuelta no cuenta como gasto ni como ingreso.</p>
       <div class="error" id="f-error"></div>
@@ -1749,6 +2107,8 @@ async function guardarPrestamo() {
   const cobrado = FP.id ? cobradoDe(FP) : devuelto;
   if (cobrado > monto) { err.textContent = `El monto no puede ser menor a lo que ya te devolvió (${pesos(cobrado)}).`; return; }
   const p = { id: FP.id || nuevoId(), nombre, monto, fecha, vence, nota, creado: FP.creado || Date.now(), cobros: FP.cobros || [] };
+  const cuentaP = S.cuentas.length ? SEL.prest : FP.cuentaId;
+  if (cuentaDe(cuentaP)) p.cuentaId = cuentaP;
   if (!FP.id && devuelto) p.cobros = [{ id: nuevoId(), monto: devuelto, fecha, nota: 'Devuelto antes de registrarlo', creado: Date.now(), inicial: true }];
   const i = S.prestamos.findIndex(x => x.id === p.id);
   if (i >= 0) S.prestamos[i] = p; else S.prestamos.push(p);
@@ -1780,6 +2140,7 @@ function abrirFormCobro(prestamoId, cobroId) {
       <input id="co-monto" class="entrada monto" type="text" inputmode="numeric" autocomplete="off" placeholder="$0" aria-label="Monto devuelto" data-in="monto" value="${FCo.monto ? '$' + miles(FCo.monto) : ''}">
       <div class="chips" style="margin:-6px 0 0"><button class="chip" type="button" data-a="cobroTodo" data-v="${tope}">Todo (${pesos(tope)})</button></div>
       <label class="campo"><span>Fecha</span><input id="co-fecha" class="entrada" type="date" value="${FCo.fecha}"></label>
+      ${S.cuentas.length ? `<div class="campo"><span>¿A qué cuenta te llegó?</span>${chipsCuentas('cobro', FCo.id ? FCo.cuentaId : cuentaPorDefecto(true), { ninguna: 'Ninguna', sinCredito: true })}</div>` : ''}
       <label class="campo"><span>Nota (opcional)</span><input id="co-nota" class="entrada" type="text" maxlength="80" placeholder="Ej.: por Nequi" value="${esc(FCo.nota)}"></label>
       <div class="error" id="f-error"></div>
       <div class="acciones">
@@ -1798,6 +2159,8 @@ async function guardarCobro() {
   if (!monto) { err.textContent = 'Escribe cuánto te devolvió.'; return; }
   if (monto > tope) { err.textContent = `Es más de lo que te debe (${pesos(tope)}).`; return; }
   const c = { id: FCo.id || nuevoId(), monto, fecha: $('#co-fecha').value || hoyISO(), nota: $('#co-nota').value.trim(), creado: FCo.creado || Date.now(), ...(FCo.inicial ? { inicial: true } : {}) };
+  const cuentaC = S.cuentas.length ? SEL.cobro : FCo.cuentaId;
+  if (cuentaDe(cuentaC)) c.cuentaId = cuentaC;
   const p2 = { ...p, cobros: FCo.id ? p.cobros.map(x => (x.id === c.id ? c : x)) : [...(p.cobros || []), c] };
   S.prestamos = S.prestamos.map(x => (x.id === p2.id ? p2 : x));
   await guardarPrestamos();
@@ -1836,6 +2199,10 @@ function vAjustes() {
     <button class="opcion" type="button" data-a="pptoGeneral"><span class="burbuja" style="background:#0f766e;color:#fff">${ic('meta')}</span>
       <span class="txt"><div class="t1">Presupuesto del mes</div><div class="t2">${general ? pesos(general) + ' al mes, sumando todas las categorías' : 'Sin definir'}</div></span>${ic('der')}</button>
   </section>
+  <section class="tarjeta"><h2>Cuentas</h2>
+    ${S.cuentas.length ? cuentasOrden().map(c => filaCuenta(c, pesos)).join('') : '<p class="texto-ayuda">Agrega tu efectivo, Nequi, Daviplata, banco o tarjeta de crédito. Al registrar un gasto eliges de dónde salió la plata y aquí ves cuánto queda en cada una.</p>'}
+    <button class="btn sec ancho" type="button" data-a="nuevaCuenta" style="margin-top:10px">${ic('mas', 'p')} Nueva cuenta</button>
+  </section>
   <section class="tarjeta"><h2>Categorías y presupuestos <button class="enlace" type="button" data-a="ordenar">${S.ordenando ? 'Listo' : 'Ordenar'}</button></h2>
     <div class="segmento" style="margin-bottom:10px">
       <button type="button" class="${tipo === 'gasto' ? 'on' : ''}" data-a="ajTipo" data-v="gasto">Gastos</button>
@@ -1870,7 +2237,7 @@ function vAjustes() {
   }
 
   h += `<section class="tarjeta"><h2>Datos</h2>
-    <p class="texto-ayuda">${S.movs.length} movimientos, ${S.deudas.length} deudas y ${S.cats.length} categorías guardados en este teléfono.</p>
+    <p class="texto-ayuda">${cuantos(S.movs.length, 'movimiento', 'movimientos')}, ${cuantos(S.deudas.length, 'deuda', 'deudas')} y ${S.cats.length} categorías guardados en este teléfono.</p>
     <button class="opcion peligro" type="button" data-a="borrarTodo"><span class="burbuja" style="background:var(--peligro-suave);color:#b42324">${ic('basura')}</span>
       <span class="txt"><div class="t1">Borrar todos los datos</div><div class="t2">Elimina movimientos, compromisos y categorías de este teléfono</div></span></button>
   </section>
@@ -1932,29 +2299,42 @@ function aviso(texto) {
 /* ================= Formulario de movimiento ================= */
 let F = null;
 function abrirFormMov(m) {
-  F = m ? { ...m } : { id: null, tipo: 'gasto', monto: 0, fecha: hoyISO(), categoriaId: '', nota: '' };
+  F = m ? { ...m } : { id: null, tipo: 'gasto', monto: 0, fecha: hoyISO(), categoriaId: '', nota: '', cuentaId: cuentaPorDefecto() };
+  F.sinCuentaAntes = !!(m && m.id && m.tipo !== 'transferencia' && !cuentaDe(m.cuentaId));
   pintarFormMov();
   if (!m) $('#f-monto')?.focus();
 }
 function pintarFormMov() {
-  const cats = catsDe(F.tipo);
-  const html = `<div class="agarre"></div>
-    <div class="hoja-cab"><h2>${F.id ? 'Editar movimiento' : F.fijoId ? (F.tipo === 'ingreso' ? 'Registrar ingreso' : 'Registrar pago') : F.tipo === 'gasto' ? 'Nuevo gasto' : 'Nuevo ingreso'}</h2>
-      <button class="btn-icono" type="button" data-a="cerrar" aria-label="Cerrar">${ic('cerrar')}</button></div>
-    <div class="hoja-cuerpo">
-      <div class="segmento">
+  const transf = F.tipo === 'transferencia';
+  const cats = transf ? [] : catsDe(F.tipo);
+  const puedeTransf = S.cuentas.length >= 2 && !F.id && !F.fijoId && !F.deudaId;
+  const titulo = transf ? (F.id ? 'Editar transferencia' : 'Transferir entre cuentas')
+    : F.id ? 'Editar movimiento' : F.fijoId ? (F.tipo === 'ingreso' ? 'Registrar ingreso' : 'Registrar pago') : F.tipo === 'gasto' ? 'Nuevo gasto' : 'Nuevo ingreso';
+  const segmento = transf && F.id ? '' : `<div class="segmento ${puedeTransf ? 'tres' : ''}">
         <button type="button" class="${F.tipo === 'gasto' ? 'on' : ''}" data-a="fTipo" data-v="gasto">${ic('gasto', 'p')} Gasto</button>
         <button type="button" class="${F.tipo === 'ingreso' ? 'on' : ''}" data-a="fTipo" data-v="ingreso">${ic('ingreso', 'p')} Ingreso</button>
-      </div>
-      <input id="f-monto" class="entrada monto" type="text" inputmode="numeric" autocomplete="off" placeholder="$0" aria-label="Monto en pesos" data-in="monto" value="${F.monto ? '$' + miles(F.monto) : ''}">
-      <div class="campo"><span>Categoría</span>
+        ${puedeTransf ? `<button type="button" class="${transf ? 'on' : ''}" data-a="fTipo" data-v="transferencia">${ic('flechas', 'p')} Mover</button>` : ''}
+      </div>`;
+  const cuerpo = transf
+    ? `<div class="campo"><span>¿De qué cuenta sale?</span>${chipsCuentas('desde', F.desde)}</div>
+      <div class="campo"><span>¿A qué cuenta llega?</span>${chipsCuentas('hacia', F.hacia)}</div>
+      <p class="texto-ayuda" style="margin:0">${ic('info', 'p')} Mover plata entre tus cuentas (o pagar la tarjeta) no cuenta como gasto ni como ingreso.</p>`
+    : `<div class="campo"><span>Categoría</span>
         <div class="rejilla-cat">${cats.map(c => `<button type="button" class="opc-cat ${F.categoriaId === c.id ? 'on' : ''}" data-a="fCat" data-id="${c.id}">${burbuja(c)}<span>${esc(c.nombre)}</span></button>`).join('')}</div>
       </div>
+      ${S.cuentas.length ? `<div class="campo"><span>${F.tipo === 'gasto' ? '¿Con qué pagaste?' : '¿A qué cuenta llegó?'}</span>${chipsCuentas('mov', cuentaDe(F.cuentaId) ? F.cuentaId : '', { ninguna: F.sinCuentaAntes ? 'Sin cuenta' : '', sinCredito: F.tipo === 'ingreso' })}</div>` : ''}
       ${F.fijoId && S.fijos.some(x => x.id === F.fijoId) ? `<p class="texto-ayuda" style="margin:0">${ic('calendario', 'p')} Pago del gasto fijo «${esc(S.fijos.find(x => x.id === F.fijoId).nombre)}». Si este mes el valor cambió, corrígelo antes de guardar.</p>` : ''}
       ${F.fijoId && S.ingFijos.some(x => x.id === F.fijoId) ? `<p class="texto-ayuda" style="margin:0">${ic('calendario', 'p')} Pago de tu ingreso fijo «${esc(S.ingFijos.find(x => x.id === F.fijoId).nombre)}». Si esta vez llegó otro valor, corrígelo antes de guardar.</p>` : ''}
-      ${F.deudaId && S.deudas.some(d => d.id === F.deudaId) ? `<p class="texto-ayuda" style="margin:0">${ic('recibo', 'p')} Es un aporte a «${esc(S.deudas.find(d => d.id === F.deudaId).nombre)}». Si cambias el monto o la fecha, el aporte también cambia.</p>` : ''}
+      ${F.deudaId && S.deudas.some(d => d.id === F.deudaId) ? `<p class="texto-ayuda" style="margin:0">${ic('recibo', 'p')} Es un aporte a «${esc(S.deudas.find(d => d.id === F.deudaId).nombre)}». Si cambias el monto o la fecha, el aporte también cambia.</p>` : ''}`;
+  const html = `<div class="agarre"></div>
+    <div class="hoja-cab"><h2>${titulo}</h2>
+      <button class="btn-icono" type="button" data-a="cerrar" aria-label="Cerrar">${ic('cerrar')}</button></div>
+    <div class="hoja-cuerpo">
+      ${segmento}
+      <input id="f-monto" class="entrada monto" type="text" inputmode="numeric" autocomplete="off" placeholder="$0" aria-label="Monto en pesos" data-in="monto" value="${F.monto ? '$' + miles(F.monto) : ''}">
+      ${cuerpo}
       <label class="campo"><span>Fecha</span><input id="f-fecha" class="entrada" type="date" value="${F.fecha}" max="2100-12-31"></label>
-      <label class="campo"><span>Nota (opcional)</span><input id="f-nota" class="entrada" type="text" maxlength="120" placeholder="${F.tipo === 'gasto' ? 'Ej.: almuerzo con amigos' : 'Ej.: pago de la quincena'}" value="${esc(F.nota)}" enterkeyhint="done"></label>
+      <label class="campo"><span>Nota (opcional)</span><input id="f-nota" class="entrada" type="text" maxlength="120" placeholder="${transf ? 'Ej.: retiro del cajero' : F.tipo === 'gasto' ? 'Ej.: almuerzo con amigos' : 'Ej.: pago de la quincena'}" value="${esc(F.nota)}" enterkeyhint="done"></label>
       <div class="error" id="f-error"></div>
       <div class="acciones">
         ${F.id ? `<button class="btn peligro" type="button" data-a="fEliminar">${ic('basura', 'p')} Eliminar</button>` : ''}
@@ -1968,18 +2348,24 @@ function leerFormMov() {
   F.monto = Number(($('#f-monto')?.value || '').replace(/\D/g, '')) || 0;
   F.fecha = $('#f-fecha')?.value || F.fecha;
   F.nota = ($('#f-nota')?.value || '').trim();
+  if (F.tipo === 'transferencia') { F.desde = SEL.desde || ''; F.hacia = SEL.hacia || ''; }
+  else if (S.cuentas.length && $('#hoja .chips-cuenta')) F.cuentaId = SEL.mov || '';
 }
 async function guardarMov() {
   leerFormMov();
+  if (F.tipo === 'transferencia') { guardarTransferencia(); return; }
   const err = $('#f-error');
   if (!F.monto) { err.textContent = 'Escribe el monto.'; $('#f-monto').focus(); return; }
   if (!F.categoriaId) { err.textContent = 'Elige una categoría.'; return; }
   if (!/^\d{4}-\d{2}-\d{2}$/.test(F.fecha)) { err.textContent = 'Elige una fecha válida.'; return; }
+  if (S.cuentas.length && !F.cuentaId && !F.sinCuentaAntes) { err.textContent = F.tipo === 'gasto' ? 'Elige con qué pagaste.' : 'Elige a qué cuenta llegó.'; return; }
   const nuevo = !F.id;
   const m = { id: F.id || nuevoId(), tipo: F.tipo, monto: F.monto, fecha: F.fecha, categoriaId: F.categoriaId, nota: F.nota, creado: F.creado || Date.now() };
   if (F.deudaId) m.deudaId = F.deudaId;
   if (F.fijoId) m.fijoId = F.fijoId;
+  if (cuentaDe(F.cuentaId)) m.cuentaId = F.cuentaId;
   try { await DB.poner('movimientos', m); } catch (e) { err.textContent = 'No se pudo guardar. Intenta de nuevo.'; return; }
+  if (nuevo && m.cuentaId && m.cuentaId !== S.aj.cuentaUsual) guardarAjuste('cuentaUsual', m.cuentaId);
   // Si es el gasto de un aporte, el aporte queda con el mismo monto y fecha.
   const deuda = m.deudaId && S.deudas.find(d => d.id === m.deudaId);
   if (deuda) {
@@ -1996,6 +2382,7 @@ async function guardarMov() {
   aviso(nuevo ? (m.tipo === 'gasto' ? 'Gasto guardado' : 'Ingreso guardado') : 'Cambios guardados');
 }
 async function eliminarMov() {
+  if (F.tipo === 'transferencia') { eliminarTransferencia(); return; }
   const id = F.id;
   const m = S.movs.find(x => x.id === id);
   const deuda = m.deudaId && S.deudas.find(d => d.id === m.deudaId && (d.aportes || []).some(a => a.movId === m.id));
@@ -2114,8 +2501,8 @@ async function entregarArchivo(nombre, contenido, mime) {
 }
 async function guardarCopia() {
   const datos = {
-    app: 'mis-gastos', version: 4, fecha: new Date().toISOString(), categorias: S.cats, movimientos: S.movs, deudas: S.deudas, fijos: S.fijos, metas: S.metas,
-    presupuestoGeneral: S.aj.presupuestoGeneral || 0, ingresosFijos: S.ingFijos, prestamos: S.prestamos,
+    app: 'mis-gastos', version: 5, fecha: new Date().toISOString(), categorias: S.cats, movimientos: S.movs, deudas: S.deudas, fijos: S.fijos, metas: S.metas,
+    presupuestoGeneral: S.aj.presupuestoGeneral || 0, ingresosFijos: S.ingFijos, prestamos: S.prestamos, cuentas: S.cuentas, transferencias: S.transf,
   };
   const ok = await entregarArchivo(`mis-gastos-copia-${hoyISO()}.json`, JSON.stringify(datos), 'application/json');
   if (ok) { await guardarAjuste('ultimaCopia', Date.now()); render(); aviso('Copia lista'); }
@@ -2123,8 +2510,9 @@ async function guardarCopia() {
 async function exportarCSV() {
   if (!S.movs.length) { aviso('No hay movimientos para exportar'); return; }
   const celda = v => { const s = String(v ?? ''); return /[;"\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
-  const filas = [['Fecha', 'Tipo', 'Categoría', 'Monto', 'Nota']];
-  S.movs.slice().reverse().forEach(m => filas.push([m.fecha, m.tipo === 'ingreso' ? 'Ingreso' : 'Gasto', catDe(m.categoriaId).nombre, m.tipo === 'ingreso' ? m.monto : -m.monto, m.nota]));
+  const filas = [['Fecha', 'Tipo', 'Categoría', 'Monto', 'Nota', 'Cuenta']];
+  S.movs.slice().reverse().forEach(m => filas.push([m.fecha, m.tipo === 'ingreso' ? 'Ingreso' : 'Gasto', catDe(m.categoriaId).nombre, m.tipo === 'ingreso' ? m.monto : -m.monto, m.nota, cuentaDe(m.cuentaId)?.nombre || '']));
+  S.transf.slice().sort((a, b) => a.fecha.localeCompare(b.fecha)).forEach(t => filas.push([t.fecha, 'Transferencia', '', t.monto, t.nota, (cuentaDe(t.desde)?.nombre || '') + ' → ' + (cuentaDe(t.hacia)?.nombre || '')]));
   const csv = '﻿' + filas.map(f => f.map(celda).join(';')).join('\r\n');
   const ok = await entregarArchivo(`mis-gastos-${hoyISO()}.csv`, csv, 'text/csv');
   if (ok) aviso('Archivo CSV listo');
@@ -2152,6 +2540,7 @@ function limpiarCopia(d) {
     id: m.id, tipo: m.tipo, monto: Math.round(Number(m.monto)), fecha: m.fecha, categoriaId: String(m.categoriaId || ''), nota: String(m.nota || '').slice(0, 120), creado: Number(m.creado) || 0,
     ...(typeof m.deudaId === 'string' && m.deudaId ? { deudaId: m.deudaId } : {}),
     ...(typeof m.fijoId === 'string' && m.fijoId ? { fijoId: m.fijoId } : {}),
+    ...(typeof m.cuentaId === 'string' && m.cuentaId ? { cuentaId: m.cuentaId } : {}),
   }));
   const fechaOk = f => /^\d{4}-\d{2}-\d{2}$/.test(f);
   const entero = (v, min, max) => Math.min(max, Math.max(min, Math.round(Number(v) || 0)));
@@ -2172,10 +2561,27 @@ function limpiarCopia(d) {
   });
   const prestamos = (Array.isArray(d.prestamos) ? d.prestamos : []).filter(x => x && typeof x.id === 'string' && typeof x.nombre === 'string' && Number(x.monto) > 0).map(x => ({
     id: x.id, nombre: x.nombre.slice(0, 50), monto: Math.round(Number(x.monto)), fecha: fechaOk(x.fecha) ? x.fecha : hoyISO(), vence: fechaOk(x.vence) ? x.vence : '',
-    nota: String(x.nota || '').slice(0, 120), creado: Number(x.creado) || 0,
+    nota: String(x.nota || '').slice(0, 120), creado: Number(x.creado) || 0, ...(typeof x.cuentaId === 'string' && x.cuentaId ? { cuentaId: x.cuentaId } : {}),
     cobros: (Array.isArray(x.cobros) ? x.cobros : []).filter(a => a && typeof a.id === 'string' && Number(a.monto) > 0 && fechaOk(a.fecha)).map(a => ({
       id: a.id, monto: Math.round(Number(a.monto)), fecha: a.fecha, nota: String(a.nota || '').slice(0, 80), creado: Number(a.creado) || 0, ...(a.inicial === true ? { inicial: true } : {}),
+      ...(typeof a.cuentaId === 'string' && a.cuentaId ? { cuentaId: a.cuentaId } : {}),
     })),
+  }));
+  const tiposOk = Object.keys(TIPOS_CUENTA);
+  const cuentas = (Array.isArray(d.cuentas) ? d.cuentas : []).filter(x => x && typeof x.id === 'string' && typeof x.nombre === 'string').map((x, i) => {
+    const tipo = tiposOk.includes(x.tipo) ? x.tipo : 'efectivo';
+    return {
+      id: x.id, nombre: x.nombre.slice(0, 30), tipo, creado: Number(x.creado) || 0, orden: Number.isFinite(Number(x.orden)) ? Number(x.orden) : i,
+      saldoInicial: Math.round(Number(x.saldoInicial) || 0), ...(fechaOk(x.cuadrado) ? { cuadrado: x.cuadrado } : {}),
+      ajustes: (Array.isArray(x.ajustes) ? x.ajustes : []).filter(a => a && typeof a.id === 'string' && Number(a.monto) && fechaOk(a.fecha)).map(a => ({
+        id: a.id, fecha: a.fecha, monto: Math.round(Number(a.monto)), nota: String(a.nota || '').slice(0, 80), creado: Number(a.creado) || 0,
+      })),
+      ...(tipo === 'credito' ? { cupo: entero(x.cupo, 0, 1e12), diaCorte: entero(x.diaCorte, 0, 31), diaPago: entero(x.diaPago, 0, 31) } : { ahorro: x.ahorro === true }),
+    };
+  });
+  const idsCuenta = new Set(cuentas.map(c => c.id));
+  const transferencias = (Array.isArray(d.transferencias) ? d.transferencias : []).filter(t => t && typeof t.id === 'string' && idsCuenta.has(t.desde) && idsCuenta.has(t.hacia) && t.desde !== t.hacia && Number(t.monto) > 0 && fechaOk(t.fecha)).map(t => ({
+    id: t.id, desde: t.desde, hacia: t.hacia, monto: Math.round(Number(t.monto)), fecha: t.fecha, nota: String(t.nota || '').slice(0, 120), creado: Number(t.creado) || 0,
   }));
   const fijos = (Array.isArray(d.fijos) ? d.fijos : []).filter(x => x && typeof x.id === 'string' && typeof x.nombre === 'string' && Number(x.monto) > 0).map(x => ({
     id: x.id, nombre: x.nombre.slice(0, 40), monto: Math.round(Number(x.monto)), dia: Math.min(31, Math.max(1, Math.round(Number(x.dia) || 1))),
@@ -2190,7 +2596,7 @@ function limpiarCopia(d) {
     ...(Number(x.meses) > 0 ? { meses: entero(x.meses, 1, 24) } : {}),
   }));
   if (!cats.some(c => c.tipo === 'gasto') || !cats.some(c => c.tipo === 'ingreso')) return null;
-  return { cats, movs, deudas, fijos, metas, ingresosFijos, prestamos, fecha: d.fecha, presupuestoGeneral: Math.max(0, Math.round(Number(d.presupuestoGeneral) || 0)) };
+  return { cats, movs, deudas, fijos, metas, ingresosFijos, prestamos, cuentas, transferencias, fecha: d.fecha, presupuestoGeneral: Math.max(0, Math.round(Number(d.presupuestoGeneral) || 0)) };
 }
 async function restaurarDesde(archivo) {
   let datos;
@@ -2202,26 +2608,28 @@ async function restaurarDesde(archivo) {
   const f = datos.fecha ? new Date(datos.fecha) : null;
   const ok = await confirmar({
     titulo: '¿Restaurar esta copia?',
-    texto: `La copia${f && !isNaN(f) ? ' del ' + f.getDate() + ' de ' + MESES[f.getMonth()] + ' de ' + f.getFullYear() : ''} tiene ${datos.movs.length} movimientos y ${datos.deudas.length} deudas. Reemplazará lo que hay ahora en este teléfono (${S.movs.length} movimientos y ${S.deudas.length} deudas).`,
+    texto: `La copia${f && !isNaN(f) ? ' del ' + f.getDate() + ' de ' + MESES[f.getMonth()] + ' de ' + f.getFullYear() : ''} tiene ${cuantos(datos.movs.length, 'movimiento', 'movimientos')} y ${cuantos(datos.deudas.length, 'deuda', 'deudas')}. Reemplazará lo que hay ahora en este teléfono (${cuantos(S.movs.length, 'movimiento', 'movimientos')} y ${cuantos(S.deudas.length, 'deuda', 'deudas')}).`,
     boton: 'Restaurar',
     peligro: S.movs.length > 0,
   });
   if (!ok) return;
   await DB.reemplazarTodo(datos.cats, datos.movs, datos.deudas);
   S.cats = datos.cats; S.movs = datos.movs; S.deudas = datos.deudas; S.fijos = datos.fijos; S.metas = datos.metas;
-  S.ingFijos = datos.ingresosFijos; S.prestamos = datos.prestamos;
+  S.ingFijos = datos.ingresosFijos; S.prestamos = datos.prestamos; S.cuentas = datos.cuentas; S.transf = datos.transferencias;
   await guardarAjuste('presupuestoGeneral', datos.presupuestoGeneral);
   await guardarFijos();
   await guardarMetas();
   await guardarIngFijos();
   await guardarPrestamos();
+  await guardarCuentas();
+  await guardarTransf();
   ordenarMovs();
   render();
   aviso('Copia restaurada');
 }
 async function borrarTodo() {
   abrirHoja(`<div class="dialogo"><h2>¿Borrar todos los datos?</h2>
-    <p>Se eliminarán ${S.movs.length} movimientos, ${S.deudas.length} deudas, tus gastos e ingresos fijos, tus metas, lo que te deben y tus categorías de este teléfono. No se puede deshacer. Si quieres conservarlos, guarda antes una copia.</p>
+    <p>Se eliminarán ${cuantos(S.movs.length, 'movimiento', 'movimientos')}, ${cuantos(S.deudas.length, 'deuda', 'deudas')}, tus gastos e ingresos fijos, tus metas, lo que te deben, tus cuentas y tus categorías de este teléfono. No se puede deshacer. Si quieres conservarlos, guarda antes una copia.</p>
     <label class="campo" style="margin-bottom:18px"><span>Para confirmar escribe BORRAR</span><input id="d-borrar" class="entrada" type="text" autocomplete="off" autocapitalize="characters" data-in="confirmaBorrar"></label>
     <div class="acciones"><button class="btn sec" type="button" data-a="cerrar">Cancelar</button>
     <button id="d-borrar-si" class="btn peligro lleno" type="button" data-a="borrarSi" disabled>Borrar todo</button></div></div>`, true);
@@ -2230,12 +2638,14 @@ async function borrarSi() {
   cerrarHoja();
   const cats = categoriasIniciales();
   await DB.reemplazarTodo(cats, [], []);
-  S.cats = cats; S.movs = []; S.deudas = []; S.fijos = []; S.metas = []; S.ingFijos = []; S.prestamos = [];
+  S.cats = cats; S.movs = []; S.deudas = []; S.fijos = []; S.metas = []; S.ingFijos = []; S.prestamos = []; S.cuentas = []; S.transf = [];
   await guardarAjuste('presupuestoGeneral', 0);
   await guardarFijos();
   await guardarMetas();
   await guardarIngFijos();
   await guardarPrestamos();
+  await guardarCuentas();
+  await guardarTransf();
   render(true);
   aviso('Datos borrados');
 }
@@ -2322,6 +2732,21 @@ const ACC = {
   aporteTodo(el) { $('#a-monto').value = '$' + miles(Number(el.dataset.v)); $('#f-error').textContent = ''; },
   guardarAporte() { guardarAporte(); },
   eliminarAporte() { eliminarAporte(); },
+  // Cuentas
+  verCuenta(el) { if (el.dataset.id) abrirCuenta(el.dataset.id); else cerrarHoja(); },
+  nuevaCuenta() { abrirFormCuenta(null); },
+  editarCuenta(el) { const c = cuentaDe(el.dataset.id); if (c) abrirFormCuenta(c); },
+  cuTipo(el) { leerFormCuenta(); FCu.tipo = el.dataset.v; pintarFormCuenta(); },
+  guardarCuenta() { guardarCuenta(); },
+  eliminarCuenta(el) { eliminarCuenta(el.dataset.id); },
+  cuadrar(el) { abrirCuadre(el.dataset.id); },
+  guardarCuadre() { guardarCuadre(); },
+  quitarAjuste(el) { quitarAjuste(el.dataset.id, el.dataset.ap); },
+  transferir(el) { abrirTransferencia(el.dataset.id && !esCredito(cuentaDe(el.dataset.id)) ? el.dataset.id : '', el.dataset.id && esCredito(cuentaDe(el.dataset.id)) ? el.dataset.id : ''); },
+  editarTransf(el) { const t = S.transf.find(x => x.id === el.dataset.id); if (t) abrirFormMov({ ...t, tipo: 'transferencia' }); },
+  pagarTarjeta(el) { pagarTarjeta(el.dataset.id); },
+  elegirCuenta(el) { SEL[el.dataset.g] = el.dataset.id; el.parentElement.querySelectorAll('.chip').forEach(b => b.classList.toggle('on', b === el)); const e = $('#f-error'); if (e) e.textContent = ''; },
+  ocultarInvitCuentas() { guardarAjuste('ocultarInvitCuentas', true).then(() => render()); },
   pagarCuota(el) { const d = S.deudas.find(x => x.id === el.dataset.id); if (d) abrirFormAporte(d.id, null, cuotaPendiente(d, mesHoy()), $('#capa').hidden); },
   marcarCuota(el) { marcarCuota(el.dataset.id, el.dataset.v === '1'); },
   // Ingresos fijos
@@ -2404,7 +2829,7 @@ const ACC = {
     const mismo = S.f.desde === el.dataset.d && S.f.hasta === el.dataset.h;
     S.f.desde = mismo ? '' : el.dataset.d; S.f.hasta = mismo ? '' : el.dataset.h; render();
   },
-  limpiarFiltros() { S.f.cat = ''; S.f.desde = ''; S.f.hasta = ''; render(); },
+  limpiarFiltros() { S.f.cat = ''; S.f.desde = ''; S.f.hasta = ''; S.f.cuenta = ''; render(); },
   masMovs() { S.limite += 150; $('#resultados').innerHTML = htmlResultados(); },
   // Estadísticas
   estModo(el) { S.est.modo = el.dataset.v; render(); },
@@ -2417,7 +2842,16 @@ const ACC = {
     S.verFiltros = true; S.vista = 'movimientos'; S.limite = 150; render(true);
   },
   // Formulario de movimiento
-  fTipo(el) { leerFormMov(); if (F.tipo !== el.dataset.v) { F.tipo = el.dataset.v; F.categoriaId = ''; } pintarFormMov(); },
+  fTipo(el) {
+    leerFormMov();
+    const v = el.dataset.v;
+    if (F.tipo !== v) {
+      if (v === 'transferencia') { F.desde = F.desde || cuentaPorDefecto(true); F.hacia = F.hacia || (cuentasOrden().find(c => c.id !== F.desde) || {}).id || ''; }
+      else if (F.tipo === 'transferencia') F.cuentaId = F.cuentaId || cuentaPorDefecto();
+      F.tipo = v; F.categoriaId = '';
+    }
+    pintarFormMov();
+  },
   fCat(el) {
     F.categoriaId = el.dataset.id;
     $('#hoja').querySelectorAll('.opc-cat').forEach(b => b.classList.toggle('on', b.dataset.id === F.categoriaId));
@@ -2454,6 +2888,7 @@ document.addEventListener('input', e => {
     const d = t.value.replace(/\D/g, '').replace(/^0+/, '').slice(0, 12);
     t.value = d ? '$' + miles(Number(d)) : '';
     const err = $('#f-error'); if (err) err.textContent = '';
+    if (t.id === 'cu-real') mostrarDifCuadre();
   } else if (t.dataset.in === 'buscar') {
     S.f.texto = t.value; S.limite = 150;
     $('#resultados').innerHTML = htmlResultados();
@@ -2489,6 +2924,8 @@ async function iniciar() {
     S.metas = Array.isArray(S.aj.metas) ? S.aj.metas : [];
     S.ingFijos = Array.isArray(S.aj.ingresosFijos) ? S.aj.ingresosFijos : [];
     S.prestamos = Array.isArray(S.aj.prestamos) ? S.aj.prestamos : [];
+    S.cuentas = Array.isArray(S.aj.cuentas) ? S.aj.cuentas : [];
+    S.transf = Array.isArray(S.aj.transferencias) ? S.aj.transferencias : [];
     ordenarMovs();
     render();
   } catch (e) {
