@@ -1,7 +1,7 @@
 'use strict';
 /* Mis gastos — registro personal de gastos e ingresos.
    Todo se guarda solo en este teléfono (IndexedDB). Sin servidores ni cuentas. */
-const VERSION_APP = '5';
+const VERSION_APP = '6';
 
 /* ================= Íconos de línea ================= */
 const IC = {
@@ -213,6 +213,7 @@ const S = {
   prestamos: [],  // plata que te deben
   cuentas: [],    // efectivo, Nequi, banco, tarjetas de crédito
   transf: [],     // transferencias entre cuentas
+  favs: [],       // favoritos: se registran con un toque
   comp: 'deudas',
   deudaVista: 'debo',
   hayVersion: false,
@@ -356,6 +357,12 @@ function vInicio() {
   </section>`;
 
   if (S.mes === mesHoy()) {
+    h += htmlSinAnotar();
+    const antYm = sumarMeses(S.mes, -1);
+    if (Number(hoyISO().slice(8)) <= 7 && S.aj.cierreVisto !== antYm) h += htmlCierre(antYm, cifra, true);
+  } else if (S.mes < mesHoy()) h += htmlCierre(S.mes, cifra, false);
+
+  if (S.mes === mesHoy()) {
     // Avisos del próximo pago (si llegó, si vence algo antes) o invitación a agregar el salario
     h += htmlPago(hp, cifra);
     h += htmlCuentas(cifra);
@@ -367,6 +374,7 @@ function vInicio() {
         ${pend.length > 5 ? `<p class="texto-ayuda" style="margin:8px 0 0">Y ${pend.length - 5} más en Compromisos.</p>` : ''}</section>`;
     }
     h += htmlPorCobrar();
+    h += htmlRentaInicio(cifra);
   }
 
   // Presupuestos del mes: general y por categoría
@@ -594,6 +602,281 @@ function mesesVentana() {
   return out;
 }
 
+/* ================= Versión 6: regla 50/30/20, favoritos, hormiga, proyección, renta y cierre ================= */
+// Regla 50/30/20: cada categoría de gasto es necesidad, gusto o ahorro y deudas.
+const GRUPOS = {
+  necesidad: { nombre: 'Necesidades', corto: 'Necesidad', meta: 50, color: '#257de0' },
+  gusto: { nombre: 'Gustos', corto: 'Gusto', meta: 30, color: '#f47230' },
+  ahorro: { nombre: 'Ahorro y deudas', corto: 'Ahorro', meta: 20, color: '#008a17' },
+};
+const ICONOS_NECESIDAD = ['mercado', 'transporte', 'casa', 'servicios', 'celular', 'salud', 'educacion', 'familia', 'mascota', 'escudo'];
+const grupoDe = c => (GRUPOS[c.grupo] ? c.grupo : c.icono === 'ahorro' || c.icono === 'tarjeta' ? 'ahorro' : ICONOS_NECESIDAD.includes(c.icono) ? 'necesidad' : 'gusto');
+function regla(ms) {
+  const t = totales(ms);
+  const g = { necesidad: 0, gusto: 0, ahorro: 0 };
+  ms.forEach(m => { if (m.tipo === 'gasto') g[m.deudaId ? 'ahorro' : grupoDe(catDe(m.categoriaId))] += m.monto; });
+  const sobra = Math.max(0, t.ing - t.gas);
+  g.ahorro += sobra;
+  // Si gastaste más de lo que ganaste, los porcentajes se miden sobre lo gastado.
+  return { g, sobra, base: Math.max(t.ing, t.gas), ing: t.ing, gas: t.gas };
+}
+function htmlRegla(ms) {
+  const r = regla(ms);
+  if (!r.gas || !r.base) return '';
+  const pct = k => Math.round((r.g[k] / r.base) * 100);
+  const filas = Object.entries(GRUPOS).map(([k, G]) => {
+    const p = pct(k), bien = k === 'ahorro' ? p >= G.meta : p <= G.meta;
+    return `<div class="regla-fila"><div class="fila"><span class="punto" style="background:${G.color}"></span><span class="nom">${G.nombre}</span>
+        <span class="meta-r ${bien ? 'ok' : 'mal'}">${k === 'ahorro' ? 'mínimo' : 'máximo'} ${G.meta} %</span><b>${p} %</b></div>
+      <div class="pista"><span style="width:${Math.min(100, p)}%;background:${G.color}"></span><i style="left:${G.meta}%"></i></div>
+      <div class="det">${pesos(r.g[k])}${k === 'ahorro' && r.sobra ? (r.sobra === r.g.ahorro ? ' · lo que te sobró' : ` · incluye ${pesos(r.sobra)} que te sobró`) : ''}</div></div>`;
+  }).join('');
+  let consejo;
+  if (r.gas > r.ing) consejo = r.ing ? `Gastaste ${pesos(r.gas - r.ing)} más de lo que ganaste, así que no quedó nada para ahorrar.` : 'No hay ingresos en este periodo: los porcentajes se miden sobre lo que gastaste.';
+  else if (pct('gusto') > 30) consejo = `Si bajas los gustos al 30 %, te quedarían unos ${pesos(redondearMil(r.g.gusto - r.base * 0.3))} más para ahorrar.`;
+  else if (pct('necesidad') > 50) consejo = 'Tus necesidades pesan más de la mitad. Revisa si puedes bajar vivienda, servicios o transporte.';
+  else if (pct('ahorro') >= 20) consejo = 'Vas muy bien: cumples la regla.';
+  else consejo = 'Vas cerca. Intenta guardar un poco más al recibir tu ingreso.';
+  return `<section class="tarjeta"><h2>Regla 50/30/20 <button class="enlace" type="button" data-a="clasificar">Clasificar</button></h2>
+    <p class="sub-tarjeta">De lo que ${r.gas > r.ing ? 'gastaste' : 'ganaste'}: la mitad para lo necesario, 30 % para gustos y 20 % para ahorrar o pagar deudas.</p>
+    ${filas}<p class="texto-ayuda" style="margin:10px 0 0">${consejo}</p></section>`;
+}
+function abrirClasificar() {
+  abrirHoja(`<div class="agarre"></div>
+    <div class="hoja-cab"><h2>Clasificar categorías</h2><button class="btn-icono" type="button" data-a="cerrar" aria-label="Cerrar">${ic('cerrar')}</button></div>
+    <div class="hoja-cuerpo">
+      <p class="texto-ayuda" style="margin:0"><b>Necesidad:</b> lo que no puedes dejar de pagar. <b>Gusto:</b> lo que podrías recortar. <b>Ahorro:</b> lo que guardas. Los abonos a deudas siempre cuentan como ahorro y deudas.</p>
+      ${catsDe('gasto').map(c => `<div class="clasif"><div class="fila">${burbuja(c)}<span>${esc(c.nombre)}</span></div>
+        <div class="segmento tres">${Object.entries(GRUPOS).map(([k, G]) => `<button type="button" class="${grupoDe(c) === k ? 'on' : ''}" data-a="grupoCat" data-id="${c.id}" data-v="${k}">${G.corto}</button>`).join('')}</div></div>`).join('')}
+      <div class="acciones"><button class="btn prim" type="button" data-a="cerrar">${ic('check', 'p')} Listo</button></div>
+    </div>`);
+}
+async function cambiarGrupo(el) {
+  const c = S.cats.find(x => x.id === el.dataset.id);
+  if (!c || !GRUPOS[el.dataset.v]) return;
+  c.grupo = el.dataset.v;
+  await DB.poner('categorias', c);
+  el.parentElement.querySelectorAll('button').forEach(b => b.classList.toggle('on', b === el));
+  render();
+}
+
+// Favoritos: gastos o ingresos que se repiten y se registran con un toque.
+const guardarFavs = () => guardarAjuste('favoritos', S.favs);
+const favsValidos = () => S.favs.filter(f => S.cats.some(c => c.id === f.categoriaId && c.tipo === f.tipo));
+const nombreFav = f => f.nota || catDe(f.categoriaId).nombre;
+function htmlFavsForm() {
+  const lista = favsValidos();
+  if (!lista.length) return '';
+  return `<div class="campo"><span>Favoritos · un toque y queda guardado</span><div class="chips favs">${lista.map(f => {
+    const c = catDe(f.categoriaId);
+    return `<button class="chip" type="button" data-a="usarFav" data-id="${f.id}"><span class="mini-b" style="background:${c.color};color:${tintaSobre(c.color)}">${ic(c.icono, 'p')}</span>${esc(nombreFav(f))} <b>${f.tipo === 'ingreso' ? '+' : ''}${pesos(f.monto)}</b></button>`;
+  }).join('')}</div></div>`;
+}
+async function usarFav(id) {
+  const f = S.favs.find(x => x.id === id);
+  if (!f) return;
+  const fecha = /^\d{4}-\d{2}-\d{2}$/.test($('#f-fecha')?.value || '') ? $('#f-fecha').value : hoyISO();
+  const c0 = cuentaDe(f.cuentaId);
+  const cuenta = !S.cuentas.length ? '' : c0 && !(f.tipo === 'ingreso' && esCredito(c0)) ? c0.id : cuentaPorDefecto(f.tipo === 'ingreso');
+  const m = { id: nuevoId(), tipo: f.tipo, monto: f.monto, fecha, categoriaId: f.categoriaId, nota: f.nota || '', creado: Date.now(), ...(cuenta ? { cuentaId: cuenta } : {}) };
+  await DB.poner('movimientos', m);
+  S.movs.push(m);
+  ordenarMovs();
+  if (S.vista === 'inicio') S.mes = m.fecha.slice(0, 7);
+  cerrarHoja();
+  render();
+  aviso(`${nombreFav(f)} guardado`, async () => {
+    await DB.quitar('movimientos', m.id);
+    S.movs = S.movs.filter(x => x.id !== m.id);
+    render();
+    aviso('Listo, lo quité');
+  });
+}
+async function agregarFav(m) {
+  const igual = S.favs.find(f => f.tipo === m.tipo && f.monto === m.monto && f.categoriaId === m.categoriaId && (f.nota || '') === (m.nota || ''));
+  if (igual) return false;
+  S.favs.push({ id: nuevoId(), tipo: m.tipo, monto: m.monto, categoriaId: m.categoriaId, nota: m.nota || '', ...(m.cuentaId ? { cuentaId: m.cuentaId } : {}), creado: Date.now() });
+  await guardarFavs();
+  return true;
+}
+function htmlFavsAjustes() {
+  const lista = favsValidos();
+  return `<section class="tarjeta"><h2>Favoritos</h2>
+    ${lista.length ? lista.map(f => `<div class="opcion">${burbuja(catDe(f.categoriaId))}
+        <span class="txt"><div class="t1">${esc(nombreFav(f))}</div><div class="t2">${f.tipo === 'ingreso' ? 'Ingreso' : 'Gasto'} de ${pesos(f.monto)}${cuentaDe(f.cuentaId) ? ' · ' + esc(cuentaDe(f.cuentaId).nombre) : ''}</div></span>
+        <button class="btn-icono" type="button" data-a="quitarFav" data-id="${f.id}" aria-label="Quitar ${esc(nombreFav(f))} de favoritos">${ic('basura')}</button></div>`).join('')
+      : `<p class="texto-ayuda" style="margin:0">Para lo que pagas seguido (el almuerzo, el bus, la recarga): al registrarlo marca «Guardar también como favorito». La próxima vez, al tocar ${ic('mas', 'p')} lo registras con un solo toque.</p>`}
+  </section>`;
+}
+async function quitarFav(id) {
+  const f = S.favs.find(x => x.id === id);
+  if (!f) return;
+  const ok = await confirmar({ titulo: '¿Quitar este favorito?', texto: `«${esc(nombreFav(f))}» por ${pesos(f.monto)}. Los movimientos que ya registraste no cambian.`, boton: 'Quitar', peligro: true });
+  if (!ok) return;
+  S.favs = S.favs.filter(x => x.id !== id);
+  await guardarFavs();
+  render();
+  aviso('Favorito quitado');
+}
+
+// Gastos hormiga: los gastos pequeños que se van sin notar.
+const umbralHormiga = () => S.aj.umbralHormiga || 20000;
+function htmlHormiga(ms, dias) {
+  const u = umbralHormiga();
+  const totalG = ms.filter(m => m.tipo === 'gasto').reduce((s, m) => s + m.monto, 0);
+  const gs = ms.filter(m => m.tipo === 'gasto' && !m.fijoId && !m.deudaId && m.monto <= u);
+  if (gs.length < 3 || !totalG) return '';
+  const suma = gs.reduce((s, m) => s + m.monto, 0);
+  const mapa = new Map();
+  gs.forEach(m => { const x = mapa.get(m.categoriaId) || { c: catDe(m.categoriaId), v: 0, n: 0 }; x.v += m.monto; x.n++; mapa.set(m.categoriaId, x); });
+  const top = [...mapa.values()].sort((a, b) => b.v - a.v).slice(0, 3);
+  return `<section class="tarjeta"><h2>Gastos hormiga <button class="enlace" type="button" data-a="umbralHormiga">Cambiar límite</button></h2>
+    <p class="hormiga-res">${gs.length} gastos pequeños (de ${pesos(u)} o menos) suman <b>${pesos(suma)}</b>, el ${Math.round((suma / totalG) * 100)} % de lo que gastaste.</p>
+    ${top.map(x => `<div class="opcion">${burbuja(x.c)}<span class="txt"><div class="t1">${esc(x.c.nombre)}</div><div class="t2">${cuantos(x.n, 'vez', 'veces')}</div></span><span class="monto">${pesos(x.v)}</span></div>`).join('')}
+    ${dias >= 7 ? `<p class="texto-ayuda" style="margin:10px 0 0">A este ritmo serían unos ${pesos(redondearMil((suma / dias) * 365))} en un año.</p>` : ''}
+  </section>`;
+}
+function abrirUmbral() {
+  abrirHoja(`<div class="agarre"></div>
+    <div class="hoja-cab"><h2>Gastos hormiga</h2><button class="btn-icono" type="button" data-a="cerrar" aria-label="Cerrar">${ic('cerrar')}</button></div>
+    <div class="hoja-cuerpo">
+      <p class="texto-ayuda" style="margin:0">Cuentan como hormiga los gastos de este valor o menos (sin contar gastos fijos ni pagos de deudas).</p>
+      <input id="hm-valor" class="entrada monto" type="text" inputmode="numeric" autocomplete="off" data-in="monto" value="$${miles(umbralHormiga())}" aria-label="Valor máximo de un gasto hormiga">
+      <div class="error" id="f-error"></div>
+      <div class="acciones"><button class="btn prim" type="button" data-a="guardarUmbral">${ic('check', 'p')} Guardar</button></div>
+    </div>`);
+}
+async function guardarUmbral() {
+  const v = Number(($('#hm-valor')?.value || '').replace(/\D/g, '')) || 0;
+  if (v < 1000) { $('#f-error').textContent = 'Escribe un valor de al menos $1.000.'; return; }
+  await guardarAjuste('umbralHormiga', v);
+  cerrarHoja();
+  render();
+  aviso('Límite guardado');
+}
+
+// Cómo terminarías el mes si sigues gastando al mismo ritmo.
+function proyeccionMes() {
+  const ym = mesHoy(), hoy = hoyISO(), dia = Number(hoy.slice(8)), total = diasDelMes(ym);
+  if (dia < 3 || dia >= total) return null;
+  const ms = movsMes(ym).filter(m => m.fecha <= hoy);
+  const t = totales(ms);
+  const variable = ms.filter(m => m.tipo === 'gasto' && !m.fijoId && !m.deudaId).reduce((s, m) => s + m.monto, 0);
+  if (!variable) return null;
+  const diario = variable / dia;
+  const pendiente = pendientesMes(ym, false).reduce((s, p) => s + p.monto, 0);
+  const ingFalta = S.ingFijos.flatMap(f => pagosDe(f, sumarDias(hoy, 1), finMes(ym))).filter(p => !p.recibido).reduce((s, p) => s + p.f.monto, 0);
+  const gasto = redondearMil(t.gas + diario * (total - dia) + pendiente);
+  return { gasto, diario, pendiente, ingreso: t.ing + ingFalta, ingFalta, ppto: S.aj.presupuestoGeneral || 0 };
+}
+function htmlProyeccion() {
+  const p = proyeccionMes();
+  if (!p) return '';
+  const nom = MESES[Number(mesHoy().slice(5)) - 1];
+  const lineas = [];
+  if (p.pendiente) lineas.push(`Incluye ${pesos(p.pendiente)} de gastos fijos y cuotas que te faltan.`);
+  if (p.ppto) lineas.push(p.gasto > p.ppto ? `Te pasarías de tu presupuesto (${pesos(p.ppto)}) por unos <b class="neg">${pesos(p.gasto - p.ppto)}</b>.` : `Te quedarían unos ${pesos(p.ppto - p.gasto)} de tu presupuesto (${pesos(p.ppto)}).`);
+  if (p.ingreso) {
+    const r = p.ingreso - p.gasto;
+    lineas.push(`Con ${p.ingFalta ? 'lo que ganaste y lo que esperas recibir' : 'lo que ganaste'} (${pesos(p.ingreso)}), ${r >= 0 ? `te quedarían unos <b>${pesos(r)}</b>` : `te faltarían unos <b class="neg">${pesos(-r)}</b>`}.`);
+  }
+  return `<section class="tarjeta"><h2>Cómo terminarías ${nom}</h2>
+    <p class="hormiga-res">Si sigues gastando como vas (unos ${pesos(Math.round(p.diario / 100) * 100)} por día), terminarás el mes con unos <b>${pesos(p.gasto)}</b> en gastos.</p>
+    ${lineas.map(l => `<p class="texto-ayuda" style="margin:6px 0 0">${l}</p>`).join('')}</section>`;
+}
+
+// Tope para declarar renta: 1.400 UVT en ingresos o en compras y consumos del año.
+const UVT_2026 = 52374; // Resolución DIAN 000238 de 2025
+const uvt = () => S.aj.uvt || UVT_2026;
+const topeRenta = () => 1400 * uvt();
+function htmlRenta(anio) {
+  const t = totales(movsEntre(anio + '-01-01', anio + '-12-31'));
+  const tope = topeRenta();
+  const barra = (nombre, v) => {
+    const p = Math.round((v / tope) * 100);
+    return `<div class="regla-fila"><div class="fila"><span class="nom">${nombre}</span><b>${pesos(v)}</b></div>
+      <div class="pista"><span class="${p >= 100 ? 'pasado' : p >= 80 ? 'medio' : ''}" style="width:${Math.min(100, p)}%"></span></div>
+      <div class="det">${p >= 100 ? 'Pasaste el tope' : `${p} % del tope · faltan ${pesos(tope - v)}`}</div></div>`;
+  };
+  return `<section class="tarjeta"><h2>Declaración de renta ${anio + 1} <button class="enlace" type="button" data-a="uvt">UVT</button></h2>
+    <p class="sub-tarjeta">Si en ${anio} tus ingresos o tus compras y consumos pasan de ${pesos(tope)} (1.400 UVT), tendrás que declarar en ${anio + 1}.</p>
+    ${barra('Ingresos del año', t.ing)}${barra('Compras y gastos del año', t.gas)}
+    <p class="texto-ayuda" style="margin:10px 0 0">También obliga tener un patrimonio de más de 4.500 UVT, o consignaciones o consumos con tarjeta por más de 1.400 UVT. Es una guía: confírmalo con un contador o en la DIAN.</p></section>`;
+}
+function htmlRentaInicio(cifra) {
+  const anio = Number(hoyISO().slice(0, 4));
+  const t = totales(movsEntre(anio + '-01-01', anio + '-12-31'));
+  const tope = topeRenta(), v = Math.max(t.ing, t.gas);
+  if (v < tope * 0.8) return '';
+  const que = t.ing >= t.gas ? 'en ingresos' : 'en compras y gastos';
+  return `<div class="caja-aviso suelta ${v >= tope ? 'mal' : ''}">${ic('recibo')}<div style="flex:1"><b>${v >= tope ? 'Tendrás que declarar renta' : 'Te acercas al tope de renta'}</b>
+    Este año llevas ${cifra(v)} ${que}, el ${Math.round((v / tope) * 100)} % del tope para declarar (${cifra(tope)}).
+    <div class="botones"><button class="enlace" type="button" data-a="verRenta">Ver detalle</button></div></div></div>`;
+}
+function abrirUVT() {
+  abrirHoja(`<div class="agarre"></div>
+    <div class="hoja-cab"><h2>Valor de la UVT</h2><button class="btn-icono" type="button" data-a="cerrar" aria-label="Cerrar">${ic('cerrar')}</button></div>
+    <div class="hoja-cuerpo">
+      <p class="texto-ayuda" style="margin:0">La DIAN cambia la UVT cada año (en 2026 vale ${pesos(UVT_2026)}). El tope para declarar renta es 1.400 UVT. Cuando salga el valor nuevo, escríbelo aquí.</p>
+      <input id="uvt-valor" class="entrada monto" type="text" inputmode="numeric" autocomplete="off" data-in="monto" value="$${miles(uvt())}" aria-label="Valor de la UVT">
+      <p class="texto-ayuda" id="uvt-tope" style="margin:0">Tope: ${pesos(topeRenta())}</p>
+      <div class="error" id="f-error"></div>
+      <div class="acciones"><button class="btn prim" type="button" data-a="guardarUVT">${ic('check', 'p')} Guardar</button></div>
+    </div>`);
+}
+async function guardarUVT() {
+  const v = Number(($('#uvt-valor')?.value || '').replace(/\D/g, '')) || 0;
+  if (v < 10000 || v > 1000000) { $('#f-error').textContent = 'Escribe un valor válido (por ejemplo $52.374).'; return; }
+  await guardarAjuste('uvt', v);
+  cerrarHoja();
+  render();
+  aviso('UVT guardada');
+}
+
+// Resumen del mes: aparece en Inicio la primera semana del mes siguiente y al ver un mes pasado.
+function htmlCierre(ym, cifra, conCerrar) {
+  const ms = movsMes(ym);
+  if (!ms.length) return '';
+  const t = totales(ms), nom = MESES[Number(ym.slice(5)) - 1];
+  const antYm = sumarMeses(ym, -1), ant = totales(movsMes(antYm));
+  const filas = [];
+  filas.push(['Ganaste', cifra(t.ing)], ['Gastaste', cifra(t.gas)]);
+  if (t.ing && t.saldo >= 0) filas.push(['Te quedó', `${cifra(t.saldo)} (${Math.round((t.saldo / t.ing) * 100)} %)`, 'ok']);
+  else if (t.saldo < 0) filas.push(['Gastaste de más', cifra(-t.saldo), 'vencido']);
+  const mp = new Map();
+  ms.filter(m => m.tipo === 'gasto').forEach(m => mp.set(m.categoriaId, (mp.get(m.categoriaId) || 0) + m.monto));
+  const top = [...mp.entries()].sort((a, b) => b[1] - a[1])[0];
+  if (top) filas.push(['Donde más gastaste', `${esc(catDe(top[0]).nombre)} · ${cifra(top[1])}`]);
+  if (ant.gas && t.gas) {
+    const d = Math.round(((t.gas - ant.gas) / ant.gas) * 100);
+    filas.push([`Frente a ${MESES[Number(antYm.slice(5)) - 1]}`, d === 0 ? 'Gastaste igual' : `${Math.abs(d)} % ${d > 0 ? 'más' : 'menos'} en gastos`, d > 0 ? 'vencido' : 'ok']);
+  }
+  const ppto = S.aj.presupuestoGeneral || 0;
+  if (ppto) filas.push(['Presupuesto', t.gas <= ppto ? 'Lo cumpliste' : `Te pasaste por ${cifra(t.gas - ppto)}`, t.gas <= ppto ? 'ok' : 'vencido']);
+  return `<section class="tarjeta"><h2>${conCerrar ? 'Así te fue en ' + nom : 'Resumen de ' + nom}</h2>
+    <div class="datos-caja">${filas.map(([a, b, c]) => `<div class="fila-dato"><span>${a}</span><b class="${c || ''}">${b}</b></div>`).join('')}</div>
+    <div class="botones" style="margin-top:12px"><button class="btn sec chico" type="button" data-a="verCierre" data-v="${ym}">${ic('grafica', 'p')} Ver estadísticas</button>
+    ${conCerrar ? `<button class="enlace" type="button" data-a="cerrarCierre" data-v="${ym}">Listo</button>` : ''}</div></section>`;
+}
+
+// Aviso suave cuando llevas dos días o más sin anotar nada.
+function htmlSinAnotar() {
+  if (S.movs.length < 5) return '';
+  const hoy = hoyISO();
+  let ult = S.aj.sinGastosHasta || '';
+  for (const m of S.movs) {
+    if (m.fecha <= hoy && m.fecha > ult) ult = m.fecha;
+    if (m.creado > 1e12) { const f = isoDe(new Date(m.creado)); if (f > ult) ult = f; }
+  }
+  for (const t of S.transf) if (t.creado > 1e12) { const f = isoDe(new Date(t.creado)); if (f > ult) ult = f; }
+  const dias = ult ? diasEntre(ult, hoy) : 0;
+  if (dias < 2) return '';
+  return `<section class="tarjeta invita">${ic('lapiz')}<div style="flex:1"><b>Llevas ${dias} días sin anotar</b>
+    ¿Gastaste algo? Anótalo ahora que lo recuerdas.
+    <div class="botones"><button class="btn prim chico" type="button" data-a="nuevoMov">${ic('mas', 'p')} Anotar</button>
+    <button class="enlace" type="button" data-a="sinGastos">No he gastado nada</button></div></div></section>`;
+}
+
 function vEstadisticas() {
   GRAF = {};
   const e = S.est;
@@ -640,6 +923,8 @@ function vEstadisticas() {
     <div class="kpi"><div class="etq">Saldo</div><div class="val ${t.saldo < 0 ? 'neg' : ''}">${pesos(t.saldo)}</div></div>
     <div class="kpi"><div class="etq">Ahorraste</div><div class="val ${ahorro !== null && ahorro < 0 ? 'neg' : ''}">${ahorro === null ? '—' : ahorro + ' %'}</div><div class="extra">de lo que ganaste</div></div>
   </div>`;
+  if (e.modo === 'mes' && e.mes === mesHoy()) h += htmlProyeccion();
+  if (e.modo === 'anio') h += htmlRenta(e.anio);
 
   // Por categoría
   const tipoCat = e.cat;
@@ -674,6 +959,12 @@ function vEstadisticas() {
     }).join('');
   }
   h += `</section>`;
+  const hoyS = hoyISO();
+  const diasPer = e.modo === 'mes' ? (e.mes === hoyS.slice(0, 7) ? Number(hoyS.slice(8)) : diasDelMes(e.mes))
+    : e.modo === 'anio' ? (String(e.anio) === hoyS.slice(0, 4) ? diasEntre(e.anio + '-01-01', hoyS) + 1 : 365)
+    : ms.length ? diasEntre(ms[ms.length - 1].fecha, hoyS) + 1 : 1;
+  h += htmlRegla(ms);
+  h += htmlHormiga(ms, diasPer);
 
   // Por mes
   const tituloMes = e.modo === 'anio' ? `Mes a mes en ${e.anio}` : e.modo === 'mes' ? 'Últimos 12 meses' : 'Mes a mes';
@@ -2203,6 +2494,7 @@ function vAjustes() {
     ${S.cuentas.length ? cuentasOrden().map(c => filaCuenta(c, pesos)).join('') : '<p class="texto-ayuda">Agrega tu efectivo, Nequi, Daviplata, banco o tarjeta de crédito. Al registrar un gasto eliges de dónde salió la plata y aquí ves cuánto queda en cada una.</p>'}
     <button class="btn sec ancho" type="button" data-a="nuevaCuenta" style="margin-top:10px">${ic('mas', 'p')} Nueva cuenta</button>
   </section>
+  ${htmlFavsAjustes()}
   <section class="tarjeta"><h2>Categorías y presupuestos <button class="enlace" type="button" data-a="ordenar">${S.ordenando ? 'Listo' : 'Ordenar'}</button></h2>
     <div class="segmento" style="margin-bottom:10px">
       <button type="button" class="${tipo === 'gasto' ? 'on' : ''}" data-a="ajTipo" data-v="gasto">Gastos</button>
@@ -2212,6 +2504,15 @@ function vAjustes() {
     ${filasCat}
     ${S.ordenando ? `<button class="btn prim ancho" type="button" data-a="ordenar" style="margin-top:10px">${ic('check', 'p')} Listo</button>`
       : `<button class="btn sec ancho" type="button" data-a="nuevaCat" style="margin-top:10px">${ic('mas', 'p')} Nueva categoría</button>`}
+  </section>
+
+  <section class="tarjeta"><h2>Estadísticas</h2>
+    <button class="opcion" type="button" data-a="clasificar" style="border-top:0"><span class="burbuja" style="background:var(--acento-suave);color:var(--acento)">${ic('grafica')}</span>
+      <span class="txt"><div class="t1">Regla 50/30/20</div><div class="t2">Elige qué categorías son necesidad, gusto o ahorro</div></span>${ic('der')}</button>
+    <button class="opcion" type="button" data-a="umbralHormiga"><span class="burbuja" style="background:var(--acento-suave);color:var(--acento)">${ic('cafe')}</span>
+      <span class="txt"><div class="t1">Gastos hormiga</div><div class="t2">Gastos de ${pesos(umbralHormiga())} o menos</div></span>${ic('der')}</button>
+    <button class="opcion" type="button" data-a="uvt"><span class="burbuja" style="background:var(--acento-suave);color:var(--acento)">${ic('recibo')}</span>
+      <span class="txt"><div class="t1">Tope de declaración de renta</div><div class="t2">UVT ${pesos(uvt())} · tope ${pesos(topeRenta())}</div></span>${ic('der')}</button>
   </section>
 
   <section class="tarjeta"><h2>Copia de seguridad</h2>
@@ -2288,12 +2589,14 @@ function responderDialogo(si) {
   if (r) r(si);
 }
 let temporizadorAviso;
-function aviso(texto) {
+function aviso(texto, deshacer) {
   const a = $('#aviso');
-  a.innerHTML = ic('check', 'p') + '<span>' + esc(texto) + '</span>';
+  a.innerHTML = ic('check', 'p') + '<span>' + esc(texto) + '</span>' + (deshacer ? '<button type="button">Deshacer</button>' : '');
+  a.classList.toggle('accion', !!deshacer);
+  if (deshacer) a.querySelector('button').onclick = () => { a.classList.remove('on', 'accion'); clearTimeout(temporizadorAviso); deshacer(); };
   a.classList.add('on');
   clearTimeout(temporizadorAviso);
-  temporizadorAviso = setTimeout(() => a.classList.remove('on'), 2200);
+  temporizadorAviso = setTimeout(() => a.classList.remove('on', 'accion'), deshacer ? 5000 : 2200);
 }
 
 /* ================= Formulario de movimiento ================= */
@@ -2330,11 +2633,13 @@ function pintarFormMov() {
     <div class="hoja-cab"><h2>${titulo}</h2>
       <button class="btn-icono" type="button" data-a="cerrar" aria-label="Cerrar">${ic('cerrar')}</button></div>
     <div class="hoja-cuerpo">
+      ${!F.id && !F.fijoId && !F.deudaId && !transf ? htmlFavsForm() : ''}
       ${segmento}
       <input id="f-monto" class="entrada monto" type="text" inputmode="numeric" autocomplete="off" placeholder="$0" aria-label="Monto en pesos" data-in="monto" value="${F.monto ? '$' + miles(F.monto) : ''}">
       ${cuerpo}
       <label class="campo"><span>Fecha</span><input id="f-fecha" class="entrada" type="date" value="${F.fecha}" max="2100-12-31"></label>
       <label class="campo"><span>Nota (opcional)</span><input id="f-nota" class="entrada" type="text" maxlength="120" placeholder="${transf ? 'Ej.: retiro del cajero' : F.tipo === 'gasto' ? 'Ej.: almuerzo con amigos' : 'Ej.: pago de la quincena'}" value="${esc(F.nota)}" enterkeyhint="done"></label>
+      ${!F.id && !F.fijoId && !F.deudaId && !transf ? `<label class="casilla"><input id="f-fav" type="checkbox" ${F.fav ? 'checked' : ''}><span><b>Guardar también como favorito</b>La próxima vez lo registras con un solo toque.</span></label>` : ''}
       <div class="error" id="f-error"></div>
       <div class="acciones">
         ${F.id ? `<button class="btn peligro" type="button" data-a="fEliminar">${ic('basura', 'p')} Eliminar</button>` : ''}
@@ -2348,6 +2653,7 @@ function leerFormMov() {
   F.monto = Number(($('#f-monto')?.value || '').replace(/\D/g, '')) || 0;
   F.fecha = $('#f-fecha')?.value || F.fecha;
   F.nota = ($('#f-nota')?.value || '').trim();
+  if ($('#f-fav')) F.fav = $('#f-fav').checked;
   if (F.tipo === 'transferencia') { F.desde = SEL.desde || ''; F.hacia = SEL.hacia || ''; }
   else if (S.cuentas.length && $('#hoja .chips-cuenta')) F.cuentaId = SEL.mov || '';
 }
@@ -2366,6 +2672,7 @@ async function guardarMov() {
   if (cuentaDe(F.cuentaId)) m.cuentaId = F.cuentaId;
   try { await DB.poner('movimientos', m); } catch (e) { err.textContent = 'No se pudo guardar. Intenta de nuevo.'; return; }
   if (nuevo && m.cuentaId && m.cuentaId !== S.aj.cuentaUsual) guardarAjuste('cuentaUsual', m.cuentaId);
+  const favNuevo = nuevo && F.fav && !m.fijoId && !m.deudaId ? await agregarFav(m) : false;
   // Si es el gasto de un aporte, el aporte queda con el mismo monto y fecha.
   const deuda = m.deudaId && S.deudas.find(d => d.id === m.deudaId);
   if (deuda) {
@@ -2379,7 +2686,7 @@ async function guardarMov() {
   if (nuevo && S.vista === 'inicio') S.mes = m.fecha.slice(0, 7);
   cerrarHoja();
   render();
-  aviso(nuevo ? (m.tipo === 'gasto' ? 'Gasto guardado' : 'Ingreso guardado') : 'Cambios guardados');
+  aviso(nuevo ? (m.tipo === 'gasto' ? 'Gasto guardado' : 'Ingreso guardado') + (favNuevo ? ' y agregado a favoritos' : '') : 'Cambios guardados');
 }
 async function eliminarMov() {
   if (F.tipo === 'transferencia') { eliminarTransferencia(); return; }
@@ -2416,7 +2723,8 @@ function pintarFormCat() {
         <button type="button" class="${FC.tipo === 'gasto' ? 'on' : ''}" data-a="cTipo" data-v="gasto">Es de gastos</button>
         <button type="button" class="${FC.tipo === 'ingreso' ? 'on' : ''}" data-a="cTipo" data-v="ingreso">Es de ingresos</button></div>`}
       ${FC.tipo === 'gasto' ? `<label class="campo"><span>Presupuesto mensual (opcional)</span>
-        <input id="c-ppto" class="entrada" type="text" inputmode="numeric" placeholder="Sin presupuesto" data-in="monto" value="${FC.presupuesto ? '$' + miles(FC.presupuesto) : ''}"></label>` : ''}
+        <input id="c-ppto" class="entrada" type="text" inputmode="numeric" placeholder="Sin presupuesto" data-in="monto" value="${FC.presupuesto ? '$' + miles(FC.presupuesto) : ''}"></label>
+        <div class="campo"><span>Para la regla 50/30/20 es</span><div class="segmento tres">${Object.entries(GRUPOS).map(([k, G]) => `<button type="button" class="${grupoDe(FC) === k ? 'on' : ''}" data-a="cGrupo" data-v="${k}">${G.corto}</button>`).join('')}</div></div>` : ''}
       <div class="campo"><span>Ícono</span><div class="rejilla-ico">${ICONOS_CAT.map(n => `<button type="button" class="opc-ico ${FC.icono === n ? 'on' : ''}" data-a="cIcono" data-v="${n}" aria-label="${n}">${ic(n)}</button>`).join('')}</div></div>
       <div class="campo"><span>Color</span><div class="rejilla-color">${COLORES.map(col => `<button type="button" class="opc-color ${FC.color === col ? 'on' : ''}" style="background:${col}" data-a="cColor" data-v="${col}" aria-label="Color ${col}"></button>`).join('')}</div></div>
       <div class="error" id="c-error"></div>
@@ -2438,7 +2746,7 @@ async function guardarCat() {
   if (!FC.nombre) { err.textContent = 'Escribe un nombre.'; return; }
   if (S.cats.some(c => c.id !== FC.id && c.tipo === FC.tipo && normal(c.nombre) === normal(FC.nombre))) { err.textContent = 'Ya existe una categoría con ese nombre.'; return; }
   const nueva = !FC.id;
-  const c = { id: FC.id || nuevoId(), tipo: FC.tipo, nombre: FC.nombre, icono: FC.icono, color: FC.color, presupuesto: FC.tipo === 'gasto' ? FC.presupuesto : 0, orden: FC.orden ?? (Math.max(0, ...S.cats.map(x => x.orden ?? 0)) + 1) };
+  const c = { id: FC.id || nuevoId(), tipo: FC.tipo, nombre: FC.nombre, icono: FC.icono, color: FC.color, presupuesto: FC.tipo === 'gasto' ? FC.presupuesto : 0, orden: FC.orden ?? (Math.max(0, ...S.cats.map(x => x.orden ?? 0)) + 1), ...(FC.tipo === 'gasto' && GRUPOS[FC.grupo] ? { grupo: FC.grupo } : {}) };
   await DB.poner('categorias', c);
   const i = S.cats.findIndex(x => x.id === c.id);
   if (i >= 0) S.cats[i] = c; else S.cats.push(c);
@@ -2501,8 +2809,9 @@ async function entregarArchivo(nombre, contenido, mime) {
 }
 async function guardarCopia() {
   const datos = {
-    app: 'mis-gastos', version: 5, fecha: new Date().toISOString(), categorias: S.cats, movimientos: S.movs, deudas: S.deudas, fijos: S.fijos, metas: S.metas,
+    app: 'mis-gastos', version: 6, fecha: new Date().toISOString(), categorias: S.cats, movimientos: S.movs, deudas: S.deudas, fijos: S.fijos, metas: S.metas,
     presupuestoGeneral: S.aj.presupuestoGeneral || 0, ingresosFijos: S.ingFijos, prestamos: S.prestamos, cuentas: S.cuentas, transferencias: S.transf,
+    favoritos: S.favs, umbralHormiga: S.aj.umbralHormiga || 0, uvt: S.aj.uvt || 0,
   };
   const ok = await entregarArchivo(`mis-gastos-copia-${hoyISO()}.json`, JSON.stringify(datos), 'application/json');
   if (ok) { await guardarAjuste('ultimaCopia', Date.now()); render(); aviso('Copia lista'); }
@@ -2535,6 +2844,7 @@ function limpiarCopia(d) {
   const cats = d.categorias.filter(c => c && typeof c.id === 'string' && (c.tipo === 'gasto' || c.tipo === 'ingreso') && typeof c.nombre === 'string').map(c => ({
     id: c.id, tipo: c.tipo, nombre: c.nombre.slice(0, 40), icono: IC[c.icono] ? c.icono : 'etiqueta',
     color: /^#[0-9a-f]{6}$/i.test(c.color) ? c.color : '#8a8a8a', presupuesto: Math.max(0, Math.round(Number(c.presupuesto) || 0)), orden: Number(c.orden) || 0,
+    ...(c.tipo === 'gasto' && GRUPOS[c.grupo] ? { grupo: c.grupo } : {}),
   }));
   const movs = d.movimientos.filter(m => m && typeof m.id === 'string' && (m.tipo === 'gasto' || m.tipo === 'ingreso') && /^\d{4}-\d{2}-\d{2}$/.test(m.fecha) && Number(m.monto) > 0).map(m => ({
     id: m.id, tipo: m.tipo, monto: Math.round(Number(m.monto)), fecha: m.fecha, categoriaId: String(m.categoriaId || ''), nota: String(m.nota || '').slice(0, 120), creado: Number(m.creado) || 0,
@@ -2596,7 +2906,13 @@ function limpiarCopia(d) {
     ...(Number(x.meses) > 0 ? { meses: entero(x.meses, 1, 24) } : {}),
   }));
   if (!cats.some(c => c.tipo === 'gasto') || !cats.some(c => c.tipo === 'ingreso')) return null;
-  return { cats, movs, deudas, fijos, metas, ingresosFijos, prestamos, cuentas, transferencias, fecha: d.fecha, presupuestoGeneral: Math.max(0, Math.round(Number(d.presupuestoGeneral) || 0)) };
+  const idsCat = new Set(cats.map(c => c.id));
+  const favoritos = (Array.isArray(d.favoritos) ? d.favoritos : []).filter(f => f && typeof f.id === 'string' && (f.tipo === 'gasto' || f.tipo === 'ingreso') && idsCat.has(f.categoriaId) && Number(f.monto) > 0).map(f => ({
+    id: f.id, tipo: f.tipo, monto: Math.round(Number(f.monto)), categoriaId: f.categoriaId, nota: String(f.nota || '').slice(0, 120), creado: Number(f.creado) || 0,
+    ...(typeof f.cuentaId === 'string' && idsCuenta.has(f.cuentaId) ? { cuentaId: f.cuentaId } : {}),
+  }));
+  const umbralHormiga = entero(d.umbralHormiga, 0, 1e9), uvt = entero(d.uvt, 0, 1e6);
+  return { cats, movs, deudas, fijos, metas, ingresosFijos, prestamos, cuentas, transferencias, favoritos, umbralHormiga, uvt, fecha: d.fecha, presupuestoGeneral: Math.max(0, Math.round(Number(d.presupuestoGeneral) || 0)) };
 }
 async function restaurarDesde(archivo) {
   let datos;
@@ -2615,8 +2931,11 @@ async function restaurarDesde(archivo) {
   if (!ok) return;
   await DB.reemplazarTodo(datos.cats, datos.movs, datos.deudas);
   S.cats = datos.cats; S.movs = datos.movs; S.deudas = datos.deudas; S.fijos = datos.fijos; S.metas = datos.metas;
-  S.ingFijos = datos.ingresosFijos; S.prestamos = datos.prestamos; S.cuentas = datos.cuentas; S.transf = datos.transferencias;
+  S.ingFijos = datos.ingresosFijos; S.prestamos = datos.prestamos; S.cuentas = datos.cuentas; S.transf = datos.transferencias; S.favs = datos.favoritos;
   await guardarAjuste('presupuestoGeneral', datos.presupuestoGeneral);
+  await guardarFavs();
+  await guardarAjuste('umbralHormiga', datos.umbralHormiga >= 1000 ? datos.umbralHormiga : 0);
+  await guardarAjuste('uvt', datos.uvt >= 10000 ? datos.uvt : 0);
   await guardarFijos();
   await guardarMetas();
   await guardarIngFijos();
@@ -2629,7 +2948,7 @@ async function restaurarDesde(archivo) {
 }
 async function borrarTodo() {
   abrirHoja(`<div class="dialogo"><h2>¿Borrar todos los datos?</h2>
-    <p>Se eliminarán ${cuantos(S.movs.length, 'movimiento', 'movimientos')}, ${cuantos(S.deudas.length, 'deuda', 'deudas')}, tus gastos e ingresos fijos, tus metas, lo que te deben, tus cuentas y tus categorías de este teléfono. No se puede deshacer. Si quieres conservarlos, guarda antes una copia.</p>
+    <p>Se eliminarán ${cuantos(S.movs.length, 'movimiento', 'movimientos')}, ${cuantos(S.deudas.length, 'deuda', 'deudas')}, tus gastos e ingresos fijos, tus metas, lo que te deben, tus cuentas, tus favoritos y tus categorías de este teléfono. No se puede deshacer. Si quieres conservarlos, guarda antes una copia.</p>
     <label class="campo" style="margin-bottom:18px"><span>Para confirmar escribe BORRAR</span><input id="d-borrar" class="entrada" type="text" autocomplete="off" autocapitalize="characters" data-in="confirmaBorrar"></label>
     <div class="acciones"><button class="btn sec" type="button" data-a="cerrar">Cancelar</button>
     <button id="d-borrar-si" class="btn peligro lleno" type="button" data-a="borrarSi" disabled>Borrar todo</button></div></div>`, true);
@@ -2638,8 +2957,10 @@ async function borrarSi() {
   cerrarHoja();
   const cats = categoriasIniciales();
   await DB.reemplazarTodo(cats, [], []);
-  S.cats = cats; S.movs = []; S.deudas = []; S.fijos = []; S.metas = []; S.ingFijos = []; S.prestamos = []; S.cuentas = []; S.transf = [];
+  S.cats = cats; S.movs = []; S.deudas = []; S.fijos = []; S.metas = []; S.ingFijos = []; S.prestamos = []; S.cuentas = []; S.transf = []; S.favs = [];
   await guardarAjuste('presupuestoGeneral', 0);
+  await guardarFavs();
+  for (const k of ['cuentaUsual', 'cierreVisto', 'sinGastosHasta', 'umbralHormiga', 'uvt']) await guardarAjuste(k, '');
   await guardarFijos();
   await guardarMetas();
   await guardarIngFijos();
@@ -2865,6 +3186,19 @@ const ACC = {
   editarCat(el) { const c = S.cats.find(x => x.id === el.dataset.id); if (c) abrirFormCat(c); },
   cTipo(el) { leerFormCat(); FC.tipo = el.dataset.v; pintarFormCat(); },
   cIcono(el) { leerFormCat(); FC.icono = el.dataset.v; pintarFormCat(); },
+  cGrupo(el) { leerFormCat(); FC.grupo = el.dataset.v; pintarFormCat(); },
+  clasificar() { abrirClasificar(); },
+  grupoCat(el) { cambiarGrupo(el); },
+  usarFav(el) { usarFav(el.dataset.id); },
+  quitarFav(el) { quitarFav(el.dataset.id); },
+  umbralHormiga() { abrirUmbral(); },
+  guardarUmbral() { guardarUmbral(); },
+  uvt() { abrirUVT(); },
+  guardarUVT() { guardarUVT(); },
+  verRenta() { S.est.modo = 'anio'; S.est.anio = Number(hoyISO().slice(0, 4)); S.vista = 'estadisticas'; render(true); },
+  verCierre(el) { S.est.modo = 'mes'; S.est.mes = el.dataset.v; S.vista = 'estadisticas'; render(true); },
+  cerrarCierre(el) { guardarAjuste('cierreVisto', el.dataset.v).then(() => render()); },
+  sinGastos() { guardarAjuste('sinGastosHasta', hoyISO()).then(() => { render(); aviso('Listo, te aviso más adelante'); }); },
   cColor(el) { leerFormCat(); FC.color = el.dataset.v; pintarFormCat(); },
   cGuardar() { guardarCat(); },
   cEliminar() { leerFormCat(); eliminarCat(); },
@@ -2926,6 +3260,7 @@ async function iniciar() {
     S.prestamos = Array.isArray(S.aj.prestamos) ? S.aj.prestamos : [];
     S.cuentas = Array.isArray(S.aj.cuentas) ? S.aj.cuentas : [];
     S.transf = Array.isArray(S.aj.transferencias) ? S.aj.transferencias : [];
+    S.favs = Array.isArray(S.aj.favoritos) ? S.aj.favoritos : [];
     ordenarMovs();
     render();
   } catch (e) {
