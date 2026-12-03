@@ -1,6 +1,7 @@
 'use strict';
 /* Mis gastos — registro personal de gastos e ingresos.
    Todo se guarda solo en este teléfono (IndexedDB). Sin servidores ni cuentas. */
+const VERSION_APP = '4';
 
 /* ================= Íconos de línea ================= */
 const IC = {
@@ -87,6 +88,7 @@ const dos = n => String(n).padStart(2, '0');
 function isoDe(d) { return d.getFullYear() + '-' + dos(d.getMonth() + 1) + '-' + dos(d.getDate()); }
 const hoyISO = () => isoDe(new Date());
 function ayerISO() { const d = new Date(); d.setDate(d.getDate() - 1); return isoDe(d); }
+function sumarDias(f, k) { const [y, m, d] = f.split('-').map(Number); return isoDe(new Date(y, m - 1, d + k)); }
 function sumarMeses(ym, k) {
   let [y, m] = ym.split('-').map(Number);
   m += k;
@@ -202,7 +204,10 @@ const S = {
   deudas: [],
   fijos: [],
   metas: [],
-  comp: 'fijos',
+  ingFijos: [],   // ingresos que llegan en fechas fijas (salario)
+  prestamos: [],  // plata que te deben
+  comp: 'deudas',
+  deudaVista: 'debo',
   hayVersion: false,
 };
 
@@ -315,12 +320,19 @@ function vInicio() {
   const oculto = !!S.aj.ocultarSaldo;
   const cifra = n => (oculto ? '<span class="tapado">$ •••••</span>' : pesos(n));
   let libreHtml = '';
-  if (S.mes === mesHoy() && (S.fijos.length || S.metas.length)) {
+  const hp = S.mes === mesHoy() ? hastaPago() : null;
+  const usarPago = hp && !hp.atrasados.length && hp.prox && hp.dias > 0;
+  if (usarPago) {
+    // Con ingresos fijos, lo libre se mide hasta el próximo pago (no por mes calendario).
+    libreHtml = `<button class="libre" type="button" data-a="verPago"><div><div class="etq">Hasta tu próximo pago</div>
+      <div class="nota-libre">${hp.libre > 0 ? `${hp.dias} ${hp.dias === 1 ? 'día' : 'días'} · unos ${cifra(hp.libre / hp.dias)} por día` : `${hp.dias} ${hp.dias === 1 ? 'día' : 'días'} · no alcanza para lo que vence`}</div></div>
+      <b class="${!oculto && hp.libre < 0 ? 'neg' : ''}">${cifra(hp.libre)}</b>${ic('der', 'p')}</button>`;
+  } else if (S.mes === mesHoy() && (S.fijos.length || S.metas.length || S.deudas.some(d => d.cuota && d.diaPago))) {
     const ql = quedaLibre();
     const partes = [];
-    if (ql.fijos) partes.push(oculto ? 'tus fijos por pagar' : `${pesos(ql.fijos)} en fijos por pagar`);
+    if (ql.pendiente) partes.push(oculto ? 'lo que tienes por pagar' : `${pesos(ql.pendiente)} por pagar este mes`);
     if (ql.metas > 0) partes.push(oculto ? 'lo guardado en metas' : `${pesos(ql.metas)} guardados en metas`);
-    const nota = partes.length ? 'Después de ' + partes.join(' y ') : 'Ya pagaste todos tus fijos del mes';
+    const nota = partes.length ? 'Después de ' + partes.join(' y ') : 'Ya pagaste todo lo del mes';
     libreHtml = `<div class="libre"><div><div class="etq">Te queda libre</div><div class="nota-libre">${nota}</div></div><b class="${!oculto && ql.libre < 0 ? 'neg' : ''}">${cifra(ql.libre)}</b></div>`;
   }
   h += `<section class="tarjeta saldo">
@@ -335,14 +347,17 @@ function vInicio() {
     <div class="linea-total"><span>Saldo acumulado de todo el historial</span><b>${cifra(total.saldo)}</b></div>
   </section>`;
 
-  // Gastos fijos que faltan por pagar este mes
   if (S.mes === mesHoy()) {
-    const pend = fijosPendientes(S.mes);
+    // Avisos del próximo pago (si llegó, si vence algo antes) o invitación a agregar el salario
+    h += htmlPago(hp, cifra);
+    // Gastos fijos y cuotas que faltan por pagar este mes
+    const pend = pendientesMes(S.mes);
     if (pend.length) {
-      h += `<section class="tarjeta"><h2>Por pagar este mes <button class="enlace" type="button" data-a="irComp" data-v="fijos">Ver fijos</button></h2>
-        ${pend.slice(0, 4).map(filaPendiente).join('')}
-        ${pend.length > 4 ? `<p class="texto-ayuda" style="margin:8px 0 0">Y ${pend.length - 4} más en Compromisos.</p>` : ''}</section>`;
+      h += `<section class="tarjeta"><h2>Por pagar este mes <button class="enlace" type="button" data-a="irComp" data-v="${pend.some(p => p.clase === 'fijo') ? 'fijos' : 'deudas'}">Ver compromisos</button></h2>
+        ${pend.slice(0, 5).map(filaPendiente).join('')}
+        ${pend.length > 5 ? `<p class="texto-ayuda" style="margin:8px 0 0">Y ${pend.length - 5} más en Compromisos.</p>` : ''}</section>`;
     }
+    h += htmlPorCobrar();
   }
 
   // Presupuestos del mes: general y por categoría
@@ -704,14 +719,15 @@ const pagoDeFijo = (f, ym) => S.movs.find(m => m.fijoId === f.id && m.fecha.star
 const fijoPagado = (f, ym) => !!pagoDeFijo(f, ym) || (f.omitidos || []).includes(ym);
 const fijosOrdenados = () => S.fijos.slice().sort((a, b) => a.dia - b.dia || a.nombre.localeCompare(b.nombre, 'es'));
 const fijosPendientes = ym => fijosOrdenados().filter(f => !fijoPagado(f, ym));
-function textoVence(f, ym) {
-  if (ym !== mesHoy()) return 'Día ' + f.dia;
-  const d = diasEntre(hoyISO(), venceEn(f, ym));
+function textoFecha(fecha) {
+  const d = diasEntre(hoyISO(), fecha);
   if (d === 0) return 'Vence hoy';
   if (d === 1) return 'Vence mañana';
-  if (d > 1) return `Vence en ${d} días (${fechaCorta(venceEn(f, ym))})`;
+  if (d > 1) return `Vence en ${d} días (${fechaCorta(fecha)})`;
   return `Venció hace ${-d} ${d === -1 ? 'día' : 'días'}`;
 }
+const textoVence = (f, ym) => (ym !== mesHoy() ? 'Día ' + f.dia : textoFecha(venceEn(f, ym)));
+const enDias = n => (n === 0 ? 'hoy' : n === 1 ? 'mañana' : `en ${n} días`);
 const ahorradoDe = m => (m.aportes || []).reduce((s, a) => s + (a.tipo === 'retiro' ? -a.monto : a.monto), 0);
 const faltaMeta = m => Math.max(0, m.objetivo - ahorradoDe(m));
 const guardadoEnMes = (m, ym) => (m.aportes || []).filter(a => !a.inicial && a.fecha.startsWith(ym)).reduce((s, a) => s + (a.tipo === 'retiro' ? -a.monto : a.monto), 0);
@@ -725,36 +741,282 @@ function sugerenciaMeta(m) {
   if (m.fecha < hoyISO()) return `Te faltan ${pesos(falta)} · la fecha ya pasó`;
   return `Guarda unos ${pesos(falta / Math.max(1, meses))} al mes para llegar en ${MESES[mo - 1]} de ${y}`;
 }
-// Lo que queda libre este mes: saldo menos fijos por pagar y menos lo guardado en metas.
+// Lo que falta por pagar en un mes: gastos fijos y cuotas de deudas.
+function pendientesMes(ym) {
+  const items = fijosPendientes(ym).map(f => ({ clase: 'fijo', id: f.id, nombre: f.nombre, monto: f.monto, fecha: venceEn(f, ym), burbuja: burbuja(catDe(f.categoriaId)), ver: 'verFijo', pagar: 'pagarFijo' }));
+  for (const d of S.deudas) {
+    const monto = cuotaPendiente(d, ym);
+    if (monto > 0) items.push({ clase: 'deuda', id: d.id, nombre: d.nombre, detalle: 'Cuota', monto, fecha: venceEn({ dia: d.diaPago }, ym), burbuja: BURBUJA_DEUDA(), ver: 'verDeuda', pagar: 'pagarCuota' });
+  }
+  return items.sort((a, b) => a.fecha.localeCompare(b.fecha) || a.nombre.localeCompare(b.nombre, 'es'));
+}
+// Lo que queda libre este mes: saldo menos lo que falta por pagar y menos lo guardado en metas.
 function quedaLibre() {
   const ym = mesHoy();
   const t = totales(movsMes(ym));
-  const fijos = fijosPendientes(ym).reduce((s, f) => s + f.monto, 0);
+  const pendiente = pendientesMes(ym).reduce((s, p) => s + p.monto, 0);
   const metas = S.metas.reduce((s, m) => s + guardadoEnMes(m, ym), 0);
-  return { libre: t.saldo - fijos - metas, fijos, metas };
+  return { libre: t.saldo - pendiente - metas, pendiente, metas };
 }
 const guardarFijos = () => guardarAjuste('fijos', S.fijos);
 const guardarMetas = () => guardarAjuste('metas', S.metas);
+const guardarIngFijos = () => guardarAjuste('ingresosFijos', S.ingFijos);
+const guardarPrestamos = () => guardarAjuste('prestamos', S.prestamos);
 
 function vCompromisos() {
   const sec = S.comp;
-  const sub = { fijos: 'Lo que pagas cada mes', deudas: 'Lo que debes y lo que has abonado', metas: 'Lo que estás ahorrando' }[sec];
+  const sub = { fijos: 'Lo que pagas y recibes cada mes', deudas: 'Lo que debes y lo que te deben', metas: 'Lo que estás ahorrando' }[sec];
   const h = `<header class="cabecera"><div><h1>Compromisos</h1><div class="sub">${sub}</div></div></header>
     <div class="segmento tres" style="margin-bottom:14px">${[['fijos', 'Fijos'], ['deudas', 'Deudas'], ['metas', 'Metas']].map(([v, t]) =>
       `<button type="button" class="${sec === v ? 'on' : ''}" data-a="irComp" data-v="${v}">${t}</button>`).join('')}</div>`;
-  return h + (sec === 'fijos' ? htmlFijos() : sec === 'metas' ? htmlMetas() : htmlDeudas());
+  if (sec === 'fijos') return h + htmlFijos() + htmlIngFijos();
+  if (sec === 'metas') return h + htmlMetas();
+  return h + `<div class="chips">
+      <button class="chip ${S.deudaVista === 'debo' ? 'on' : ''}" type="button" data-a="deudaVista" data-v="debo">Yo debo</button>
+      <button class="chip ${S.deudaVista === 'meDeben' ? 'on' : ''}" type="button" data-a="deudaVista" data-v="meDeben">Me deben</button></div>`
+    + (S.deudaVista === 'meDeben' ? htmlMeDeben() : htmlDeudas());
+}
+
+/* ----- Por pagar (Inicio) ----- */
+function filaPendiente(p) {
+  const vencido = p.fecha < hoyISO();
+  return `<div class="pendiente">
+    <button class="pend-info" type="button" data-a="${p.ver}" data-id="${p.id}">${p.burbuja}
+      <span class="txt"><div class="t1">${esc(p.nombre)}</div><div class="t2 ${vencido ? 'vencido' : ''}">${vencido ? ic('alerta', 'p') + ' ' : ''}${p.detalle ? p.detalle + ' · ' : ''}${textoFecha(p.fecha)} · ${pesos(p.monto)}</div></span></button>
+    <button class="btn sec chico" type="button" data-a="${p.pagar}" data-id="${p.id}">Pagado</button>
+  </div>`;
+}
+
+/* ----- Ingresos fijos y «hasta tu próximo pago» ----- */
+// Cada ingreso fijo llega uno o dos días al mes. Un pago cuenta como recibido si hay un ingreso ligado a él
+// (campo fijoId) o un ingreso de la misma categoría por al menos la mitad del valor cerca de esa fecha.
+function fechasPago(f, desde, hasta) {
+  const out = new Set();
+  for (let ym = desde.slice(0, 7); ym <= hasta.slice(0, 7); ym = sumarMeses(ym, 1)) {
+    for (const d of f.dias) { const x = ym + '-' + dos(Math.min(d, diasDelMes(ym))); if (x >= desde && x <= hasta) out.add(x); }
+  }
+  return [...out].sort();
+}
+function pagosDe(f, desde, hasta) {
+  const todas = fechasPago(f, sumarDias(desde, -45), sumarDias(hasta, 45));
+  const creado = f.creado ? isoDe(new Date(f.creado)) : '';
+  const res = [];
+  todas.forEach((fecha, i) => {
+    if (fecha < desde || fecha > hasta) return;
+    // Ventana del pago: desde la mitad del camino con el pago anterior hasta la mitad con el siguiente.
+    const ini = i > 0 ? sumarDias(todas[i - 1], Math.floor(diasEntre(todas[i - 1], fecha) / 2) + 1) : sumarDias(fecha, -15);
+    const fin = i < todas.length - 1 ? sumarDias(fecha, Math.floor(diasEntre(fecha, todas[i + 1]) / 2)) : sumarDias(fecha, 15);
+    const mov = S.movs.find(m => m.tipo === 'ingreso' && m.fecha >= ini && m.fecha <= fin && m.fijoId === f.id)
+      || S.movs.find(m => m.tipo === 'ingreso' && m.fecha >= ini && m.fecha <= fin && !m.fijoId && m.categoriaId === f.categoriaId && m.monto >= f.monto * 0.5);
+    const marcado = (f.omitidos || []).includes(fecha);
+    res.push({ f, fecha, ini, fin, mov: mov || null, marcado, recibido: !!mov || marcado || fecha < creado });
+  });
+  return res;
+}
+const fechaEfectiva = p => (p.mov && p.mov.fecha < p.fecha ? p.mov.fecha : p.fecha);
+function estadoIngFijo(f) {
+  const hoy = hoyISO();
+  const pagos = pagosDe(f, sumarDias(hoy, -31), sumarDias(hoy, 70));
+  return {
+    atrasado: pagos.find(p => !p.recibido && p.fecha < hoy) || null,
+    prox: pagos.find(p => !p.recibido && p.fecha >= hoy) || null,
+    ultimo: pagos.filter(p => p.mov && fechaEfectiva(p) <= hoy).pop() || null,
+  };
+}
+// Cuánto tienes para gastar hasta el próximo pago: lo que te queda de lo recibido desde el último pago,
+// menos lo que vence antes de que llegue el siguiente.
+function hastaPago() {
+  if (!S.ingFijos.length) return null;
+  const hoy = hoyISO();
+  const pagos = S.ingFijos.flatMap(f => pagosDe(f, sumarDias(hoy, -31), sumarDias(hoy, 70))).sort((a, b) => a.fecha.localeCompare(b.fecha));
+  const atrasados = pagos.filter(p => !p.recibido && p.fecha < hoy);
+  const prox = pagos.find(p => !p.recibido && p.fecha >= hoy) || null;
+  const recibidos = pagos.filter(p => p.recibido && fechaEfectiva(p) <= hoy);
+  const inicio = recibidos.length ? recibidos.reduce((f, p) => (fechaEfectiva(p) > f ? fechaEfectiva(p) : f), '') : mesHoy() + '-01';
+  const limite = prox ? sumarDias(prox.fecha, -1) : hoy;
+  const oblig = [];
+  for (let ym = mesHoy(); ym + '-01' <= limite; ym = sumarMeses(ym, 1)) oblig.push(...pendientesMes(ym).filter(p => p.fecha <= limite));
+  const t = totales(movsEntre(inicio, hoy));
+  const metas = S.metas.reduce((s, m) => s + (m.aportes || []).filter(a => !a.inicial && a.fecha >= inicio && a.fecha <= hoy).reduce((x, a) => x + (a.tipo === 'retiro' ? -a.monto : a.monto), 0), 0);
+  const base = t.ing - t.gas - metas;
+  const totalOblig = oblig.reduce((s, p) => s + p.monto, 0);
+  return { prox, atrasados, inicio, base, metas, oblig, totalOblig, libre: base - totalOblig, dias: prox ? diasEntre(hoy, prox.fecha) : 0 };
+}
+// Debajo de la tarjeta de saldo: invitación a agregar el salario, «¿ya te llegó?», «hoy te pagan»
+// y la lista de lo que vence antes del próximo pago.
+function htmlPago(hp, cifra) {
+  if (!hp) {
+    if (S.ingFijos.length || S.aj.ocultarInvitPago || !S.movs.length || S.mes !== mesHoy()) return '';
+    return `<section class="tarjeta invita">${ic('calendario')}<div style="flex:1"><b>¿Te pagan en fechas fijas?</b>
+      Agrega tu salario o lo que recibes cada mes y te diremos cuánto puedes gastar por día hasta tu próximo pago.
+      <div class="botones"><button class="btn prim chico" type="button" data-a="nuevoIngFijo">${ic('mas', 'p')} Agregar ingreso fijo</button>
+      <button class="enlace" type="button" data-a="ocultarInvitPago">Ahora no</button></div></div></section>`;
+  }
+  if (hp.atrasados.length) {
+    return hp.atrasados.slice(0, 2).map(p => `<div class="caja-aviso suelta">${ic('info')}<div style="flex:1"><b>¿Ya te llegó «${esc(p.f.nombre)}» del ${fechaCorta(p.fecha)}?</b>Regístralo y te diremos cuánto puedes gastar por día hasta tu próximo pago.
+      <div class="botones"><button class="btn prim chico" type="button" data-a="cobrarIngFijo" data-id="${p.f.id}">Sí, registrarlo</button>
+      <button class="btn sec chico" type="button" data-a="marcarPago" data-id="${p.f.id}" data-f="${p.fecha}">Ya está registrado</button></div></div></div>`).join('');
+  }
+  if (!hp.prox) return '';
+  if (hp.dias === 0) {
+    return `<div class="caja-aviso suelta">${ic('calendario')}<div style="flex:1"><b>Hoy esperas «${esc(hp.prox.f.nombre)}» por ${cifra(hp.prox.f.monto)}</b>Cuando llegue, regístralo y te diremos cuánto puedes gastar por día.
+      <div class="botones"><button class="btn prim chico" type="button" data-a="cobrarIngFijo" data-id="${hp.prox.f.id}">${ic('check', 'p')} Ya llegó, registrarlo</button></div></div></div>`;
+  }
+  if (!hp.oblig.length) return '';
+  const falta = hp.libre < 0;
+  return `<div class="caja-aviso suelta ${falta ? 'mal' : ''}">${ic('alerta')}<div style="flex:1">
+    <b>${falta ? `Te faltan ${cifra(-hp.libre)} para cubrir lo que vence antes de tu pago del ${fechaCorta(hp.prox.fecha)}` : `Esto vence antes de tu pago del ${fechaCorta(hp.prox.fecha)}`}</b>
+    ${hp.oblig.slice(0, 4).map(o => `<div class="linea-oblig"><span>${esc(o.nombre)} · ${o.fecha < hoyISO() ? 'vencido' : fechaCorta(o.fecha)}</span><b>${cifra(o.monto)}</b></div>`).join('')}
+    ${hp.oblig.length > 4 ? `<div class="linea-oblig"><span>Y ${hp.oblig.length - 4} más</span></div>` : ''}
+    ${falta ? '' : '<div class="linea-oblig"><span>Ya está descontado de lo que tienes para gastar.</span></div>'}</div></div>`;
+}
+// Hoja con el detalle de cómo se calcula «hasta tu próximo pago».
+function abrirDetallePago() {
+  const hp = hastaPago();
+  if (!hp || !hp.prox) return;
+  const oculto = !!S.aj.ocultarSaldo, cifra = n => (oculto ? '$ •••••' : pesos(n));
+  const t = totales(movsEntre(hp.inicio, hoyISO()));
+  const fila = (txt, n, signo) => `<div class="fila-dato"><span>${txt}</span><b>${signo}${cifra(n)}</b></div>`;
+  abrirHoja(`<div class="agarre"></div>
+    <div class="hoja-cab"><h2>Hasta tu próximo pago</h2>
+      <button class="btn-icono" type="button" data-a="cerrar" aria-label="Cerrar">${ic('cerrar')}</button></div>
+    <div class="hoja-cuerpo">
+      <div class="saldo"><div class="etq">Tienes para gastar</div><div class="cifra ${!oculto && hp.libre < 0 ? 'neg' : ''}" style="margin-bottom:4px">${cifra(hp.libre)}</div>
+        <div class="estado-deuda">${hp.libre > 0 ? `Unos ${cifra(hp.libre / hp.dias)} por día durante ${hp.dias} ${hp.dias === 1 ? 'día' : 'días'}` : 'No alcanza para lo que vence antes del pago'}</div></div>
+      <p class="texto-ayuda" style="margin:0">Próximo pago: «${esc(hp.prox.f.nombre)}», el ${fechaLarga(hp.prox.fecha).toLowerCase()} (${enDias(hp.dias)}).</p>
+      <div class="datos-caja">
+        ${fila('Recibiste desde el ' + fechaCorta(hp.inicio), t.ing, '+')}
+        ${fila('Gastaste desde entonces', t.gas, '-')}
+        ${hp.metas ? fila('Guardaste en metas', hp.metas, hp.metas > 0 ? '-' : '+') : ''}
+        ${hp.oblig.map(o => fila(esc(o.nombre) + ' · ' + (o.fecha < hoyISO() ? 'vencido' : fechaCorta(o.fecha)), o.monto, '-')).join('')}
+        <div class="fila-dato"><span><b style="color:var(--tinta)">Te queda</b></span><b>${cifra(hp.libre)}</b></div>
+      </div>
+      <p class="texto-ayuda" style="margin:0">Cuenta lo que te queda del último pago, menos lo que vence antes del siguiente. Así ves cuánto puedes gastar cada día sin quedarte corto.</p>
+      <button class="btn sec ancho" type="button" data-a="irIngresos">${ic('calendario', 'p')} Ver mis ingresos fijos</button>
+    </div>`);
+}
+function filaIngFijo(f) {
+  const e = estadoIngFijo(f);
+  const dias = f.dias.length > 1 ? `Días ${f.dias.join(' y ')}` : `Día ${f.dias[0]}`;
+  let t2, clase = '';
+  if (e.atrasado) { t2 = `${ic('alerta', 'p')} Esperabas el pago del ${fechaCorta(e.atrasado.fecha)}`; clase = 'vencido'; }
+  else if (e.prox) t2 = `${dias} · llega ${diasEntre(hoyISO(), e.prox.fecha) <= 1 ? enDias(diasEntre(hoyISO(), e.prox.fecha)) : 'el ' + fechaCorta(e.prox.fecha)}`;
+  else t2 = dias;
+  return `<button class="opcion" type="button" data-a="verIngFijo" data-id="${f.id}">${burbuja(catDe(f.categoriaId))}
+    <span class="txt"><div class="t1">${esc(f.nombre)}</div><div class="t2 ${clase}">${t2}</div></span>
+    <span class="monto ing">+${pesos(f.monto)}</span></button>`;
+}
+function htmlIngFijos() {
+  const boton = `<button class="btn sec ancho" type="button" data-a="nuevoIngFijo" style="margin-top:10px">${ic('mas', 'p')} Nuevo ingreso fijo</button>`;
+  if (!S.ingFijos.length) {
+    return `<section class="tarjeta"><h2>Ingresos fijos</h2>
+      <p class="texto-ayuda">Agrega tu salario o lo que recibes en fechas fijas. En Inicio verás cuánto puedes gastar por día hasta tu próximo pago.</p>${boton}</section>`;
+  }
+  const total = S.ingFijos.reduce((s, f) => s + f.monto * f.dias.length, 0);
+  const lista = S.ingFijos.slice().sort((a, b) => a.dias[0] - b.dias[0] || a.nombre.localeCompare(b.nombre, 'es'));
+  return `<section class="tarjeta"><h2>Ingresos fijos <span class="nota">${pesos(total)} al mes</span></h2>${lista.map(filaIngFijo).join('')}${boton}</section>`;
+}
+function abrirIngFijo(id) {
+  const f = S.ingFijos.find(x => x.id === id);
+  if (!f) { cerrarHoja(); return; }
+  const c = catDe(f.categoriaId), e = estadoIngFijo(f), hoy = hoyISO();
+  const objetivo = e.atrasado || (e.prox && diasEntre(hoy, e.prox.fecha) <= 3 ? e.prox : null);
+  const recibidos = [...new Set(pagosDe(f, sumarDias(hoy, -150), sumarDias(hoy, 31)).filter(p => p.mov).map(p => p.mov))].sort((a, b) => b.fecha.localeCompare(a.fecha)).slice(0, 6);
+  const marcados = pagosDe(f, sumarDias(hoy, -31), sumarDias(hoy, 31)).filter(p => p.marcado && !p.mov);
+  const dias = f.dias.length > 1 ? `los días ${f.dias.join(' y ')}` : `el día ${f.dias[0]}`;
+  abrirHoja(`<div class="agarre"></div>
+    <div class="hoja-cab"><h2>${esc(f.nombre)}</h2>
+      <button class="btn-icono" type="button" data-a="cerrar" aria-label="Cerrar">${ic('cerrar')}</button></div>
+    <div class="hoja-cuerpo">
+      <div style="display:flex;gap:12px;align-items:center">${burbuja(c, true)}
+        <div><div class="t-grande">${pesos(f.monto)}</div><div class="texto-ayuda" style="margin:0">Cada mes, ${dias} · ${esc(c.nombre)}</div></div></div>
+      ${e.atrasado ? `<p class="estado-deuda vencido" style="margin:0">${ic('alerta', 'p')} Esperabas el pago del ${fechaCorta(e.atrasado.fecha)} y aún no está registrado.</p>`
+        : e.prox ? `<p class="estado-deuda" style="margin:0">Próximo pago: ${fechaLarga(e.prox.fecha).toLowerCase()} (${enDias(diasEntre(hoy, e.prox.fecha))})</p>` : ''}
+      ${objetivo ? `<button class="btn prim ancho" type="button" data-a="cobrarIngFijo" data-id="${f.id}">${ic('check', 'p')} Registrar que llegó</button>
+        <button class="enlace" type="button" data-a="marcarPago" data-id="${f.id}" data-f="${objetivo.fecha}" style="display:block;margin:-8px auto 0">Ya lo había registrado (marcar el del ${fechaCorta(objetivo.fecha)})</button>` : ''}
+      ${marcados.map(p => `<p class="estado-deuda" style="margin:0">${ic('check', 'p')} El pago del ${fechaCorta(p.fecha)} está marcado como recibido <button class="enlace" type="button" data-a="desmarcarPago" data-id="${f.id}" data-f="${p.fecha}">Desmarcar</button></p>`).join('')}
+      <div class="campo"><span>Últimos pagos recibidos</span>
+        ${recibidos.length ? `<ul class="lista">${recibidos.map(m => filaMov(m, true)).join('')}</ul>` : '<p class="texto-ayuda" style="margin:0">Aún no hay pagos registrados.</p>'}</div>
+      <div class="acciones">
+        <button class="btn sec" type="button" data-a="editarIngFijo" data-id="${f.id}">${ic('lapiz', 'p')} Editar</button>
+        <button class="btn peligro" type="button" data-a="eliminarIngFijo" data-id="${f.id}">${ic('basura', 'p')} Eliminar</button>
+      </div>
+    </div>`);
+}
+function abrirCobroIngFijo(id) {
+  const f = S.ingFijos.find(x => x.id === id);
+  if (!f) return;
+  // Si el pago llega muy tarde, la fecha de hoy caería en el siguiente pago: se propone la fecha esperada.
+  const e = estadoIngFijo(f), obj = e.atrasado || e.prox, hoy = hoyISO();
+  const fecha = !obj || (hoy >= obj.ini && hoy <= obj.fin) ? hoy : obj.fecha;
+  F = { id: null, tipo: 'ingreso', monto: f.monto, fecha, categoriaId: f.categoriaId, nota: f.nombre, fijoId: f.id };
+  pintarFormMov();
+}
+async function marcarPago(id, fecha, on) {
+  S.ingFijos = S.ingFijos.map(f => (f.id !== id ? f : { ...f, omitidos: on ? [...new Set([...(f.omitidos || []), fecha])] : (f.omitidos || []).filter(x => x !== fecha) }));
+  await guardarIngFijos();
+  render();
+  if (!$('#capa').hidden) abrirIngFijo(id);
+}
+let FI = null;
+function abrirFormIngFijo(f) {
+  const salario = catsDe('ingreso').find(c => normal(c.nombre) === 'salario') || catsDe('ingreso')[0];
+  FI = f ? { ...f, dias: [...f.dias] } : { id: null, nombre: '', monto: 0, dias: [30], categoriaId: salario ? salario.id : '', omitidos: [] };
+  pintarFormIngFijo();
+  if (!FI.id) $('#fi-nombre').focus();
+}
+function pintarFormIngFijo() {
+  const quin = FI.dias.length > 1;
+  const opc = sel => Array.from({ length: 31 }, (_, i) => i + 1).map(d => `<option value="${d}" ${sel === d ? 'selected' : ''}>Día ${d}${d === 31 ? ' (o el último del mes)' : ''}</option>`).join('');
+  abrirHoja(`<div class="agarre"></div>
+    <div class="hoja-cab"><h2>${FI.id ? 'Editar ingreso fijo' : 'Nuevo ingreso fijo'}</h2>
+      <button class="btn-icono" type="button" data-a="${FI.id ? 'verIngFijo' : 'cerrar'}" data-id="${FI.id || ''}" aria-label="Cerrar">${ic('cerrar')}</button></div>
+    <div class="hoja-cuerpo">
+      <label class="campo"><span>Nombre</span><input id="fi-nombre" class="entrada" type="text" maxlength="40" placeholder="Ej.: salario, arriendo que me pagan" value="${esc(FI.nombre)}"></label>
+      <label class="campo"><span>Valor de cada pago</span><input id="fi-monto" class="entrada monto" type="text" inputmode="numeric" autocomplete="off" placeholder="$0" data-in="monto" value="${FI.monto ? '$' + miles(FI.monto) : ''}"></label>
+      <div class="campo"><span>¿Cada cuánto te pagan?</span><div class="segmento">
+        <button type="button" class="${quin ? '' : 'on'}" data-a="fiFrec" data-v="1">Una vez al mes</button>
+        <button type="button" class="${quin ? 'on' : ''}" data-a="fiFrec" data-v="2">Cada quincena</button></div></div>
+      ${quin ? `<div class="dos"><label class="campo"><span>Primer pago</span><select id="fi-dia1" class="entrada">${opc(FI.dias[0])}</select></label>
+        <label class="campo"><span>Segundo pago</span><select id="fi-dia2" class="entrada">${opc(FI.dias[1])}</select></label></div>`
+        : `<label class="campo"><span>Día del mes en que te pagan</span><select id="fi-dia1" class="entrada">${opc(FI.dias[0])}</select></label>`}
+      <div class="campo"><span>Categoría</span>
+        <div class="rejilla-cat">${catsDe('ingreso').map(c => `<button type="button" class="opc-cat ${FI.categoriaId === c.id ? 'on' : ''}" data-a="fiCat" data-id="${c.id}">${burbuja(c)}<span>${esc(c.nombre)}</span></button>`).join('')}</div></div>
+      <div class="error" id="f-error"></div>
+      <button class="btn prim ancho" type="button" data-a="guardarIngFijo">${ic('check', 'p')} Guardar</button>
+    </div>`);
+}
+function leerFormIngFijo() {
+  FI.nombre = ($('#fi-nombre')?.value || '').trim();
+  FI.monto = Number(($('#fi-monto')?.value || '').replace(/\D/g, '')) || 0;
+  const d1 = Number($('#fi-dia1')?.value) || FI.dias[0], d2 = Number($('#fi-dia2')?.value) || FI.dias[1];
+  FI.dias = FI.dias.length > 1 ? [d1, d2] : [d1];
+}
+async function guardarIngFijo() {
+  leerFormIngFijo();
+  const err = $('#f-error');
+  if (!FI.nombre) { err.textContent = 'Escribe el nombre.'; return; }
+  if (!FI.monto) { err.textContent = 'Escribe el valor de cada pago.'; return; }
+  if (!FI.categoriaId) { err.textContent = 'Elige una categoría.'; return; }
+  const dias = [...new Set(FI.dias)].sort((a, b) => a - b);
+  const f = { id: FI.id || nuevoId(), nombre: FI.nombre, monto: FI.monto, dias, categoriaId: FI.categoriaId, omitidos: FI.omitidos || [], creado: FI.creado || Date.now() };
+  const i = S.ingFijos.findIndex(x => x.id === f.id);
+  if (i >= 0) S.ingFijos[i] = f; else S.ingFijos.push(f);
+  await guardarIngFijos();
+  render();
+  if (FI.id) { abrirIngFijo(f.id); aviso('Ingreso fijo actualizado'); } else { cerrarHoja(); aviso('Ingreso fijo agregado'); }
+}
+async function eliminarIngFijo(id) {
+  const f = S.ingFijos.find(x => x.id === id);
+  const ok = await confirmar({ titulo: `¿Eliminar «${esc(f.nombre)}»?`, texto: 'Dejará de usarse para calcular tu próximo pago. Los ingresos que ya registraste se conservan.', boton: 'Eliminar', peligro: true });
+  if (!ok) { abrirIngFijo(id); return; }
+  S.ingFijos = S.ingFijos.filter(x => x.id !== id);
+  await guardarIngFijos();
+  render();
+  aviso('Ingreso fijo eliminado');
 }
 
 /* ----- Gastos fijos ----- */
-function filaPendiente(f) {
-  const ym = mesHoy();
-  const vencido = diasEntre(hoyISO(), venceEn(f, ym)) < 0;
-  return `<div class="pendiente">
-    <button class="pend-info" type="button" data-a="verFijo" data-id="${f.id}">${burbuja(catDe(f.categoriaId))}
-      <span class="txt"><div class="t1">${esc(f.nombre)}</div><div class="t2 ${vencido ? 'vencido' : ''}">${vencido ? ic('alerta', 'p') + ' ' : ''}${textoVence(f, ym)} · ${pesos(f.monto)}</div></span></button>
-    <button class="btn sec chico" type="button" data-a="pagarFijo" data-id="${f.id}">Pagado</button>
-  </div>`;
-}
 function filaFijo(f, ym) {
   const pago = pagoDeFijo(f, ym), pagado = fijoPagado(f, ym);
   const vencido = !pagado && diasEntre(hoyISO(), venceEn(f, ym)) < 0;
@@ -777,7 +1039,7 @@ function htmlFijos() {
       <div class="estado-deuda">${falta ? `Pagaste ${pagados} de ${S.fijos.length} en ${nomMes} · faltan ${pesos(falta)}` : `${ic('check', 'p')} Pagaste todos los de ${nomMes}`}</div>
     </section>
     <div style="margin-bottom:14px">${boton}</div>
-    <section class="tarjeta"><h2>${cap(nomMes)}</h2>${fijosOrdenados().map(f => filaFijo(f, ym)).join('')}</section>`;
+    <section class="tarjeta"><h2>Gastos fijos de ${nomMes}</h2>${fijosOrdenados().map(f => filaFijo(f, ym)).join('')}</section>`;
 }
 function abrirFijo(id) {
   const f = S.fijos.find(x => x.id === id);
@@ -863,20 +1125,49 @@ async function marcarFijo(id, pagado) {
   abrirFijo(id);
 }
 
+/* ----- Fondo de emergencia ----- */
+// Gasto típico de un mes: promedio de los últimos 3 meses con gastos (sin contar el mes actual).
+function gastoMensual() {
+  const actual = mesHoy(), meses = [];
+  for (let i = 1; i <= 12 && meses.length < 3; i++) { const g = totales(movsMes(sumarMeses(actual, -i))).gas; if (g > 0) meses.push(g); }
+  if (meses.length) return meses.reduce((s, g) => s + g, 0) / meses.length;
+  return Math.max(S.fijos.reduce((s, f) => s + f.monto, 0), totales(movsMes(actual)).gas);
+}
+const fondoEmergencia = () => S.metas.find(m => m.emergencia === true) || S.metas.find(m => m.emergencia !== false && normal(m.nombre).includes('emergencia')) || null;
+const mesesTexto = n => { const r = Math.round(n * 10) / 10; return String(r).replace('.', ',') + (r === 1 ? ' mes' : ' meses'); };
+const redondearMil = n => Math.round(n / 10000) * 10000;
+function htmlFondo() {
+  const gm = gastoMensual(), f = fondoEmergencia();
+  if (!f) {
+    return `<section class="tarjeta invita">${ic('escudo')}<div style="flex:1"><b>Fondo de emergencia</b>
+      Plata guardada solo para imprevistos (una enfermedad, quedarte sin ingresos, un daño). Lo ideal es tener de 3 a 6 meses de tus gastos.${gm ? ` Gastas unos ${pesos(gm)} al mes: 3 meses serían ${pesos(redondearMil(gm * 3))}.` : ''}
+      <div class="botones"><button class="btn prim chico" type="button" data-a="nuevoFondo">${ic('mas', 'p')} Crear mi fondo</button></div></div></section>`;
+  }
+  const ah = ahorradoDe(f), meses = f.meses || 6, cubre = gm ? Math.max(0, ah / gm) : 0;
+  return `<button class="tarjeta saldo fondo" type="button" data-a="verMeta" data-id="${f.id}">
+    <div class="etq">${ic('escudo', 'p')} Fondo de emergencia</div>
+    <div class="cifra">${gm ? 'Cubre ' + mesesTexto(cubre) : pesos(ah)}</div>
+    <div class="pista" style="margin:0 0 6px"><span style="width:${gm ? Math.min(1, cubre / meses) * 100 : 0}%"></span></div>
+    <div class="estado-deuda">${gm ? `de ${meses} meses de gastos · tienes ${pesos(ah)}` : 'Registra tus gastos para saber cuántos meses cubre'}</div>
+    ${gm ? `<p class="texto-ayuda" style="margin:8px 0 0">${cubre >= meses ? 'Ya tienes tu fondo completo. ' : cubre >= 3 ? 'Vas bien: ya pasaste los 3 meses. ' : ''}Tus gastos son unos ${pesos(gm)} al mes.</p>` : ''}
+  </button>`;
+}
+
 /* ----- Metas de ahorro ----- */
 function filaMeta(m) {
   const ah = ahorradoDe(m), p = m.objetivo ? Math.min(1, Math.max(0, ah / m.objetivo)) : 1;
+  const fondo = fondoEmergencia() === m, gm = fondo ? gastoMensual() : 0;
   return `<button class="ppto" type="button" data-a="verMeta" data-id="${m.id}">
-    <div class="fila"><span class="burbuja" style="background:#0f766e;color:#fff">${ic(faltaMeta(m) ? 'meta' : 'check')}</span>
+    <div class="fila"><span class="burbuja" style="background:#0f766e;color:#fff">${ic(!faltaMeta(m) ? 'check' : fondo ? 'escudo' : 'meta')}</span>
       <span class="nom">${esc(m.nombre)}</span><span class="cnt" style="color:var(--tinta);font-weight:600;font-size:15px">${pesos(ah)}</span></div>
     <div class="pista"><span style="width:${p * 100}%"></span></div>
-    <div class="estado">${faltaMeta(m) ? `De ${pesos(m.objetivo)} · ${sugerenciaMeta(m)}` : `Meta cumplida: ${pesos(m.objetivo)}`}</div>
+    <div class="estado">${faltaMeta(m) ? `De ${pesos(m.objetivo)} · ${fondo && gm ? 'cubre ' + mesesTexto(ah / gm) + ' de gastos' : sugerenciaMeta(m)}` : `Meta cumplida: ${pesos(m.objetivo)}`}</div>
   </button>`;
 }
 function htmlMetas() {
   const boton = `<button class="btn prim ancho" type="button" data-a="nuevaMeta">${ic('mas', 'p')} Nueva meta</button>`;
   if (!S.metas.length) {
-    return `<div class="tarjeta">${vacio('No tienes metas de ahorro', 'Crea una meta (fondo de emergencia, un viaje, una compra) y abónale cada vez que puedas. Te diremos cuánto guardar al mes para llegar a tiempo.', 'meta')}${boton}</div>`;
+    return htmlFondo() + `<div class="tarjeta">${vacio('No tienes metas de ahorro', 'Crea una meta (un viaje, una compra, la prima de la moto) y abónale cada vez que puedas. Te diremos cuánto guardar al mes para llegar a tiempo.', 'meta')}${boton}</div>`;
   }
   const ym = mesHoy();
   const total = S.metas.reduce((s, m) => s + ahorradoDe(m), 0);
@@ -884,6 +1175,7 @@ function htmlMetas() {
   const activas = S.metas.filter(m => faltaMeta(m) > 0), cumplidas = S.metas.filter(m => faltaMeta(m) <= 0);
   let h = `<section class="tarjeta saldo"><div class="etq">Tienes ahorrado</div><div class="cifra">${pesos(total)}</div>
       <div class="linea-total"><span>Guardado en ${MESES[Number(ym.slice(5)) - 1]}</span><b>${pesos(mes)}</b></div></section>
+    ${htmlFondo()}
     <div style="margin-bottom:14px">${boton}</div>`;
   if (activas.length) h += `<section class="tarjeta"><h2>En progreso <span class="nota">${activas.length}</span></h2>${activas.map(filaMeta).join('')}</section>`;
   if (cumplidas.length) h += `<section class="tarjeta"><h2>Cumplidas <span class="nota">${cumplidas.length}</span></h2>${cumplidas.map(filaMeta).join('')}</section>`;
@@ -894,6 +1186,9 @@ function abrirMeta(id) {
   if (!m) { cerrarHoja(); return; }
   const ah = ahorradoDe(m), p = m.objetivo ? Math.min(1, Math.max(0, ah / m.objetivo)) : 1;
   const aportes = (m.aportes || []).slice().sort((a, b) => b.fecha.localeCompare(a.fecha) || (b.creado || 0) - (a.creado || 0));
+  const fondo = fondoEmergencia() === m, gm = fondo ? gastoMensual() : 0, meses = m.meses || 6;
+  const ideal = redondearMil(gm * meses);
+  const desfase = fondo && gm && ideal && Math.abs(ideal - m.objetivo) / ideal > 0.15;
   abrirHoja(`<div class="agarre"></div>
     <div class="hoja-cab"><h2>${esc(m.nombre)}</h2>
       <button class="btn-icono" type="button" data-a="cerrar" aria-label="Cerrar">${ic('cerrar')}</button></div>
@@ -903,8 +1198,11 @@ function abrirMeta(id) {
         <div class="cifra" style="margin-bottom:8px">${pesos(ah)}</div>
         <div class="pista" style="margin:0 0 6px"><span style="width:${p * 100}%"></span></div>
         <div class="estado-deuda">${Math.round(p * 100)} % de ${pesos(m.objetivo)}${m.fecha ? ' · para el ' + fechaCorta(m.fecha) : ''}</div>
-        <p class="texto-ayuda" style="margin:8px 0 0">${sugerenciaMeta(m)}</p>
+        <p class="texto-ayuda" style="margin:8px 0 0">${fondo && gm ? `Cubre ${mesesTexto(ah / gm)} de tus gastos (unos ${pesos(gm)} al mes). ` : ''}${sugerenciaMeta(m)}</p>
       </div>
+      ${desfase ? `<div class="caja-aviso">${ic('info')}<div style="flex:1"><b>¿Ajustar la meta a lo que gastas?</b>Con tus gastos de ahora, ${meses} meses son ${pesos(ideal)}.
+        <div class="botones"><button class="btn sec chico" type="button" data-a="actualizarFondo" data-id="${m.id}" data-v="${ideal}">Cambiar a ${pesos(ideal)}</button>
+        <button class="enlace" type="button" data-a="editarMeta" data-id="${m.id}">Elegir otros meses</button></div></div></div>` : ''}
       <div class="acciones">
         <button class="btn prim" type="button" data-a="abonoMeta" data-id="${m.id}" data-t="abono">${ic('mas', 'p')} Abonar</button>
         ${ah > 0 ? `<button class="btn sec" type="button" data-a="abonoMeta" data-id="${m.id}" data-t="retiro">${ic('gasto', 'p')} Retirar</button>` : ''}
@@ -923,20 +1221,36 @@ function abrirMeta(id) {
     </div>`);
 }
 let FMe = null;
-function abrirFormMeta(m) {
-  FMe = m ? { ...m } : { id: null, nombre: '', objetivo: 0, fecha: '', aportes: [] };
+function abrirFormMeta(m, fondoNuevo) {
+  const gm = gastoMensual();
+  FMe = m ? { ...m } : fondoNuevo ? { id: null, nombre: 'Fondo de emergencia', objetivo: redondearMil(gm * 6), fecha: '', aportes: [], emergencia: true, meses: 6 }
+    : { id: null, nombre: '', objetivo: 0, fecha: '', aportes: [] };
+  const esFondo = FMe.id ? fondoEmergencia()?.id === FMe.id : !!FMe.emergencia;
+  const otroFondo = fondoEmergencia() && fondoEmergencia().id !== FMe.id;
+  const meses = FMe.meses || 6;
   abrirHoja(`<div class="agarre"></div>
-    <div class="hoja-cab"><h2>${FMe.id ? 'Editar meta' : 'Nueva meta'}</h2>
+    <div class="hoja-cab"><h2>${FMe.id ? 'Editar meta' : fondoNuevo ? 'Fondo de emergencia' : 'Nueva meta'}</h2>
       <button class="btn-icono" type="button" data-a="${FMe.id ? 'verMeta' : 'cerrar'}" data-id="${FMe.id || ''}" aria-label="Cerrar">${ic('cerrar')}</button></div>
     <div class="hoja-cuerpo">
-      <label class="campo"><span>¿Para qué estás ahorrando?</span><input id="me-nombre" class="entrada" type="text" maxlength="40" placeholder="Ej.: fondo de emergencia, viaje, moto" value="${esc(FMe.nombre)}"></label>
+      <label class="campo"><span>¿Para qué estás ahorrando?</span><input id="me-nombre" class="entrada" type="text" maxlength="40" placeholder="Ej.: viaje, moto, estudio" value="${esc(FMe.nombre)}"></label>
+      ${otroFondo ? '' : `<label class="casilla"><input id="me-emerg" type="checkbox" ${esFondo ? 'checked' : ''}><span><b>Es mi fondo de emergencia</b>Te diremos cuántos meses de gastos cubre.</span></label>
+      <label class="campo" id="me-meses-campo" ${esFondo ? '' : 'hidden'}><span>¿Cuántos meses de gastos quieres cubrir?</span><select id="me-meses" class="entrada">
+        ${[3, 4, 6, 9, 12].map(n => `<option value="${n}" ${n === meses ? 'selected' : ''}>${n} meses${gm ? ' · ' + pesos(redondearMil(gm * n)) : ''}</option>`).join('')}</select></label>`}
       <label class="campo"><span>¿Cuánto quieres reunir?</span><input id="me-objetivo" class="entrada monto" type="text" inputmode="numeric" autocomplete="off" placeholder="$0" data-in="monto" value="${FMe.objetivo ? '$' + miles(FMe.objetivo) : ''}"></label>
       <label class="campo"><span>¿Para cuándo? (opcional)</span><input id="me-fecha" class="entrada" type="date" value="${FMe.fecha || ''}"></label>
       ${FMe.id ? '' : `<label class="campo"><span>¿Ya tienes algo ahorrado? (opcional)</span><input id="me-inicial" class="entrada" type="text" inputmode="numeric" autocomplete="off" placeholder="$0" data-in="monto"></label>`}
       <div class="error" id="f-error"></div>
       <button class="btn prim ancho" type="button" data-a="guardarMeta">${ic('check', 'p')} Guardar</button>
     </div>`);
-  if (!FMe.id) $('#me-nombre').focus();
+  if (!FMe.id && !fondoNuevo) $('#me-nombre').focus();
+}
+// Al marcar «fondo de emergencia» o cambiar los meses, se propone el monto según tus gastos.
+function cambioFormMeta(t) {
+  const casilla = $('#me-emerg'), campo = $('#me-meses-campo');
+  if (!casilla || !campo) return;
+  campo.hidden = !casilla.checked;
+  const gm = gastoMensual();
+  if (casilla.checked && gm && (t.id === 'me-meses' || !$('#me-objetivo').value)) $('#me-objetivo').value = '$' + miles(redondearMil(gm * Number($('#me-meses').value)));
 }
 async function guardarMeta() {
   const err = $('#f-error');
@@ -947,7 +1261,12 @@ async function guardarMeta() {
   if (!nombre) { err.textContent = 'Escribe para qué estás ahorrando.'; return; }
   if (!objetivo) { err.textContent = 'Escribe cuánto quieres reunir.'; return; }
   const m = { id: FMe.id || nuevoId(), nombre, objetivo, fecha, creado: FMe.creado || Date.now(), aportes: FMe.aportes || [] };
+  if ($('#me-emerg')) {
+    m.emergencia = $('#me-emerg').checked;
+    if (m.emergencia) m.meses = Number($('#me-meses').value) || 6;
+  } else if (typeof FMe.emergencia === 'boolean') m.emergencia = FMe.emergencia;
   if (!FMe.id && inicial) m.aportes = [{ id: nuevoId(), tipo: 'abono', monto: inicial, fecha: hoyISO(), nota: 'Ahorrado antes de crear la meta', creado: Date.now(), inicial: true }];
+  if (m.emergencia) S.metas = S.metas.map(x => (x.id !== m.id && x.emergencia ? { ...x, emergencia: false } : x));
   const i = S.metas.findIndex(x => x.id === m.id);
   if (i >= 0) S.metas[i] = m; else S.metas.push(m);
   await guardarMetas();
@@ -1035,15 +1354,39 @@ async function eliminarAbono() {
 const pagadoDe = d => (d.aportes || []).reduce((s, a) => s + a.monto, 0);
 const pendienteDe = d => Math.max(0, d.monto - pagadoDe(d));
 const ultimaFechaDe = d => (d.aportes || []).reduce((f, a) => (a.fecha > f ? a.fecha : f), d.fecha);
+const BURBUJA_DEUDA = () => '<span class="burbuja" style="background:#64748b;color:#fff">' + ic('recibo') + '</span>';
+const abonadoEnMes = (d, ym) => (d.aportes || []).filter(a => !a.inicial && a.fecha.startsWith(ym)).reduce((s, a) => s + a.monto, 0);
+// Lo que falta de la cuota de un mes (0 si no tiene cuota con día de pago, ya se pagó o se marcó).
+function cuotaPendiente(d, ym) {
+  if (!d.cuota || !d.diaPago) return 0;
+  const pend = pendienteDe(d);
+  if (pend <= 0 || (d.omitidos || []).includes(ym) || venceEn({ dia: d.diaPago }, ym) < d.fecha) return 0;
+  const ab = abonadoEnMes(d, ym);
+  return Math.max(0, Math.min(d.cuota, pend + ab) - ab);
+}
+// Cuántas cuotas faltan y en qué mes terminarías de pagar.
+function finDeuda(d) {
+  const pend = pendienteDe(d);
+  if (!d.cuota || pend <= 0) return null;
+  const ym = mesHoy();
+  const n = Math.ceil(pend / d.cuota);
+  const yaEsteMes = abonadoEnMes(d, ym) >= d.cuota || (d.omitidos || []).includes(ym) || (d.diaPago && venceEn({ dia: d.diaPago }, ym) < d.fecha);
+  return { n, fin: sumarMeses(yaEsteMes ? sumarMeses(ym, 1) : ym, n - 1) };
+}
+const textoFin = fd => `${fd.n} ${fd.n === 1 ? 'cuota' : 'cuotas'} · terminas en ${MESES[Number(fd.fin.slice(5)) - 1]} de ${fd.fin.slice(0, 4)}`;
 
 function filaDeuda(d) {
   const pag = pagadoDe(d), pend = pendienteDe(d), p = d.monto ? Math.min(1, pag / d.monto) : 1;
   const n = (d.aportes || []).length;
+  const fd = finDeuda(d), cp = cuotaPendiente(d, mesHoy());
+  const venc = cp && venceEn({ dia: d.diaPago }, mesHoy()) < hoyISO();
+  const linea2 = pend && d.cuota ? `<div class="estado ${venc ? 'pasado' : ''}">${venc ? ic('alerta', 'p') + ' Cuota vencida · ' : cp && d.diaPago ? `Cuota día ${d.diaPago} · ` : ''}${fd ? textoFin(fd) : ''}</div>` : '';
   return `<button class="ppto" type="button" data-a="verDeuda" data-id="${d.id}">
     <div class="fila"><span class="burbuja" style="background:${pend ? '#64748b' : '#e8f5ea'};color:${pend ? '#fff' : 'var(--texto-ingreso)'}">${ic(pend ? 'recibo' : 'check')}</span>
       <span class="nom">${esc(d.nombre)}</span><span class="cnt" style="color:var(--tinta);font-weight:600;font-size:15px">${pend ? pesos(pend) : 'Pagada'}</span></div>
     <div class="pista"><span style="width:${p * 100}%"></span></div>
     <div class="estado">${pend ? `Pagado ${pesos(pag)} de ${pesos(d.monto)}` : `Pagaste ${pesos(d.monto)}`}${n ? ' · ' + n + (n === 1 ? ' aporte' : ' aportes') : ''}</div>
+    ${linea2}
   </button>`;
 }
 
@@ -1072,6 +1415,38 @@ function htmlDeudas() {
   return h;
 }
 
+function htmlCuota(d) {
+  if (!d.cuota || pendienteDe(d) <= 0) return '';
+  const ym = mesHoy(), nomMes = MESES[Number(ym.slice(5)) - 1];
+  const cp = cuotaPendiente(d, ym), fd = finDeuda(d), ab = abonadoEnMes(d, ym);
+  const marcada = (d.omitidos || []).includes(ym);
+  let esteMes = '';
+  if (d.diaPago) {
+    const vence = venceEn({ dia: d.diaPago }, ym);
+    if (vence < d.fecha) esteMes = '<b>Empieza el próximo mes</b>';
+    else if (marcada) esteMes = `<b class="ok">${ic('check', 'p')} Marcada como pagada</b>`;
+    else if (!cp) esteMes = `<b class="ok">${ic('check', 'p')} Pagada</b>`;
+    else esteMes = `<b class="${vence < hoyISO() ? 'vencido' : ''}">${ab ? `Faltan ${pesos(cp)} · ` : ''}${textoFecha(vence)}</b>`;
+  }
+  return `<div class="datos-caja">
+      <div class="fila-dato"><span>Cuota</span><b>${pesos(d.cuota)} al mes${d.diaPago ? ', el día ' + d.diaPago : ''}</b></div>
+      ${esteMes ? `<div class="fila-dato"><span>${cap(nomMes)}</span>${esteMes}</div>` : ''}
+      ${fd ? `<div class="fila-dato"><span>Te faltan</span><b>${textoFin(fd)}</b></div>` : ''}
+    </div>
+    ${cp ? `<button class="btn prim ancho" type="button" data-a="pagarCuota" data-id="${d.id}">${ic('check', 'p')} Pagar cuota: ${pesos(cp)}</button>
+      <button class="enlace" type="button" data-a="marcarCuota" data-id="${d.id}" data-v="1" style="display:block;margin:-8px auto 0">Ya la pagué (sin registrar gasto)</button>` : ''}
+    ${marcada ? `<button class="enlace" type="button" data-a="marcarCuota" data-id="${d.id}" data-v="0" style="display:block;margin:-8px auto 0">Desmarcar la cuota de ${nomMes}</button>` : ''}`;
+}
+async function marcarCuota(id, on) {
+  const ym = mesHoy();
+  const d = S.deudas.find(x => x.id === id);
+  const d2 = { ...d, omitidos: on ? [...new Set([...(d.omitidos || []), ym])] : (d.omitidos || []).filter(x => x !== ym) };
+  await DB.poner('deudas', d2);
+  S.deudas = S.deudas.map(x => (x.id === id ? d2 : x));
+  render();
+  abrirDeuda(id);
+}
+
 function abrirDeuda(id) {
   const d = S.deudas.find(x => x.id === id);
   if (!d) { cerrarHoja(); return; }
@@ -1088,7 +1463,8 @@ function abrirDeuda(id) {
         <div class="estado-deuda">Pagado ${pesos(pag)} de ${pesos(d.monto)} · desde el ${fechaCorta(d.fecha)}</div>
         ${d.nota ? `<p class="texto-ayuda" style="margin:8px 0 0">${esc(d.nota)}</p>` : ''}
       </div>
-      ${pend ? `<button class="btn prim ancho" type="button" data-a="nuevoAporte" data-id="${d.id}">${ic('mas', 'p')} Agregar aporte</button>` : ''}
+      ${htmlCuota(d)}
+      ${pend ? `<button class="btn ${cuotaPendiente(d, mesHoy()) ? 'sec' : 'prim'} ancho" type="button" data-a="nuevoAporte" data-id="${d.id}">${ic('mas', 'p')} ${cuotaPendiente(d, mesHoy()) ? 'Abonar otro valor' : 'Agregar aporte'}</button>` : ''}
       <div class="campo"><span>Aportes</span>
         ${aportes.length ? `<ul class="lista">${aportes.map(a => `<li><button class="mov" type="button" data-a="editarAporte" data-id="${d.id}" data-ap="${a.id}">
           <span class="burbuja" style="background:#e8f5ea;color:var(--texto-ingreso)">${ic('check')}</span>
@@ -1112,8 +1488,14 @@ function abrirFormDeuda(d) {
       <label class="campo"><span>¿A quién o qué le debes?</span><input id="d-nombre" class="entrada" type="text" maxlength="50" placeholder="Ej.: préstamo del banco, tarjeta, Juan" value="${esc(FD.nombre)}"></label>
       <label class="campo"><span>Monto total que debes</span><input id="d-monto" class="entrada monto" type="text" inputmode="numeric" autocomplete="off" placeholder="$0" data-in="monto" value="${FD.monto ? '$' + miles(FD.monto) : ''}"></label>
       ${FD.id ? '' : `<label class="campo"><span>¿Ya has pagado una parte? (opcional)</span><input id="d-pagado" class="entrada" type="text" inputmode="numeric" autocomplete="off" placeholder="$0" data-in="monto"></label>`}
+      <div class="dos">
+        <label class="campo"><span>Cuota al mes (opcional)</span><input id="d-cuota" class="entrada" type="text" inputmode="numeric" autocomplete="off" placeholder="$0" data-in="monto" value="${FD.cuota ? '$' + miles(FD.cuota) : ''}"></label>
+        <label class="campo"><span>Día de pago</span><select id="d-dia" class="entrada"><option value="0">Sin día fijo</option>${Array.from({ length: 31 }, (_, i) => i + 1).map(n =>
+          `<option value="${n}" ${FD.diaPago === n ? 'selected' : ''}>Día ${n}</option>`).join('')}</select></label>
+      </div>
+      <p class="texto-ayuda" style="margin:-8px 0 0">Con la cuota te decimos cuándo terminas de pagar; con el día, la verás en «Por pagar este mes». Si tiene intereses, pon como monto total la suma de las cuotas que te faltan.</p>
       <label class="campo"><span>Fecha de la deuda</span><input id="d-fecha" class="entrada" type="date" value="${FD.fecha}"></label>
-      <label class="campo"><span>Nota (opcional)</span><input id="d-nota" class="entrada" type="text" maxlength="120" placeholder="Ej.: cuotas de $200.000 cada mes" value="${esc(FD.nota)}"></label>
+      <label class="campo"><span>Nota (opcional)</span><input id="d-nota" class="entrada" type="text" maxlength="120" placeholder="Ej.: préstamo para la moto" value="${esc(FD.nota)}"></label>
       <div class="error" id="f-error"></div>
       <button class="btn prim ancho" type="button" data-a="guardarDeuda">${ic('check', 'p')} Guardar</button>
     </div>`);
@@ -1126,11 +1508,14 @@ async function guardarDeuda() {
   const yaPagado = $('#d-pagado') ? Number($('#d-pagado').value.replace(/\D/g, '')) || 0 : 0;
   const fecha = $('#d-fecha').value || hoyISO();
   const nota = $('#d-nota').value.trim();
+  const cuota = Number($('#d-cuota').value.replace(/\D/g, '')) || 0;
+  const diaPago = Number($('#d-dia').value) || 0;
   if (!nombre) { err.textContent = 'Escribe a quién o qué le debes.'; return; }
   if (!monto) { err.textContent = 'Escribe el monto que debes.'; return; }
   const pagado = FD.id ? pagadoDe(FD) : yaPagado;
   if (pagado > monto) { err.textContent = `El monto no puede ser menor a lo que ya pagaste (${pesos(pagado)}).`; return; }
-  const d = { id: FD.id || nuevoId(), nombre, monto, fecha, nota, creado: FD.creado || Date.now(), aportes: FD.aportes || [] };
+  if (diaPago && !cuota) { err.textContent = 'Si eliges un día de pago, escribe también la cuota.'; return; }
+  const d = { id: FD.id || nuevoId(), nombre, monto, fecha, nota, creado: FD.creado || Date.now(), aportes: FD.aportes || [], cuota, diaPago, omitidos: FD.omitidos || [] };
   if (!FD.id && yaPagado) d.aportes = [{ id: nuevoId(), monto: yaPagado, fecha, nota: 'Pagado antes de registrarla', creado: Date.now(), movId: '', inicial: true }];
   await DB.poner('deudas', d);
   const i = S.deudas.findIndex(x => x.id === d.id);
@@ -1172,22 +1557,24 @@ async function asegurarCatDeudas() {
 const notaAporte = (d, nota) => 'Aporte a ' + d.nombre + (nota ? ' · ' + nota : '');
 
 let FA = null;
-function abrirFormAporte(deudaId, aporteId) {
+function abrirFormAporte(deudaId, aporteId, montoInicial, desdeInicio) {
   const d = S.deudas.find(x => x.id === deudaId);
   if (!d) return;
   const a = aporteId ? (d.aportes || []).find(x => x.id === aporteId) : null;
-  FA = a ? { ...a, deudaId } : { id: null, deudaId, monto: 0, fecha: hoyISO(), nota: '', movId: '' };
+  const nomMes = MESES[Number(mesHoy().slice(5)) - 1];
+  FA = a ? { ...a, deudaId } : { id: null, deudaId, monto: montoInicial || 0, fecha: hoyISO(), nota: montoInicial ? 'Cuota de ' + nomMes : '', movId: '', desdeInicio: !!desdeInicio };
   const tope = pendienteDe(d) + (a ? a.monto : 0);
   const cat = catDeudas();
+  const cp = !a && cuotaPendiente(d, mesHoy());
   abrirHoja(`<div class="agarre"></div>
-    <div class="hoja-cab"><h2>${a ? 'Editar aporte' : 'Nuevo aporte'}</h2>
-      <button class="btn-icono" type="button" data-a="volverDeuda" data-id="${d.id}" aria-label="Volver">${ic('cerrar')}</button></div>
+    <div class="hoja-cab"><h2>${a ? 'Editar aporte' : montoInicial ? 'Pagar cuota' : 'Nuevo aporte'}</h2>
+      <button class="btn-icono" type="button" data-a="${FA.desdeInicio ? 'cerrar' : 'volverDeuda'}" data-id="${d.id}" aria-label="Volver">${ic('cerrar')}</button></div>
     <div class="hoja-cuerpo">
       <p class="texto-ayuda" style="margin:0">A «${esc(d.nombre)}» · ${a ? 'máximo' : 'te falta pagar'} ${pesos(tope)}</p>
       <input id="a-monto" class="entrada monto" type="text" inputmode="numeric" autocomplete="off" placeholder="$0" aria-label="Monto del aporte" data-in="monto" value="${FA.monto ? '$' + miles(FA.monto) : ''}">
-      <div class="chips" style="margin:-6px 0 0"><button class="chip" type="button" data-a="aporteTodo" data-v="${tope}">Pagar todo (${pesos(tope)})</button></div>
+      <div class="chips" style="margin:-6px 0 0">${cp && cp < tope ? `<button class="chip" type="button" data-a="aporteTodo" data-v="${cp}">Cuota (${pesos(cp)})</button>` : ''}<button class="chip" type="button" data-a="aporteTodo" data-v="${tope}">Pagar todo (${pesos(tope)})</button></div>
       <label class="campo"><span>Fecha</span><input id="a-fecha" class="entrada" type="date" value="${FA.fecha}"></label>
-      <label class="campo"><span>Nota (opcional)</span><input id="a-nota" class="entrada" type="text" maxlength="80" placeholder="Ej.: cuota de diciembre" value="${esc(FA.nota)}"></label>
+      <label class="campo"><span>Nota (opcional)</span><input id="a-nota" class="entrada" type="text" maxlength="80" placeholder="Ej.: cuota de ${nomMes}" value="${esc(FA.nota)}"></label>
       ${a ? (a.movId ? '<p class="texto-ayuda" style="margin:0">Este aporte también está en tus gastos; se actualizará allá.</p>' : '')
         : `<label class="casilla"><input id="a-gasto" type="checkbox" checked><span><b>Registrarlo también como gasto</b>Se suma a tus gastos del mes en la categoría «${esc(cat ? cat.nombre : 'Deudas')}».</span></label>`}
       <div class="error" id="f-error"></div>
@@ -1228,7 +1615,7 @@ async function guardarAporte() {
   await DB.poner('deudas', d2);
   S.deudas = S.deudas.map(x => (x.id === d2.id ? d2 : x));
   render();
-  abrirDeuda(d2.id);
+  if (FA.desdeInicio) cerrarHoja(); else abrirDeuda(d2.id);
   aviso(pendienteDe(d2) <= 0 ? '¡Terminaste de pagar esta deuda!' : 'Aporte guardado');
 }
 async function eliminarAporte() {
@@ -1244,6 +1631,191 @@ async function eliminarAporte() {
   render();
   abrirDeuda(d2.id);
   aviso('Aporte eliminado');
+}
+
+/* ================= Me deben (plata que prestaste) ================= */
+// Prestar y recibir lo prestado no cuenta como gasto ni ingreso: solo se lleva la cuenta de quién te debe.
+const cobradoDe = p => (p.cobros || []).reduce((s, c) => s + c.monto, 0);
+const porCobrar = p => Math.max(0, p.monto - cobradoDe(p));
+const BURBUJA_PRESTAMO = listo => `<span class="burbuja" style="background:${listo ? '#e8f5ea' : '#257de0'};color:${listo ? 'var(--texto-ingreso)' : '#fff'}">${ic(listo ? 'check' : 'familia')}</span>`;
+function textoVencePrestamo(p) {
+  if (!p.vence) return '';
+  const d = diasEntre(hoyISO(), p.vence);
+  if (d < 0) return `Debía pagarte el ${fechaCorta(p.vence)}`;
+  if (d === 0) return 'Debe pagarte hoy';
+  return `Te paga el ${fechaCorta(p.vence)}${d <= 7 ? ' (' + enDias(d) + ')' : ''}`;
+}
+function filaPrestamo(p) {
+  const falta = porCobrar(p), cob = cobradoDe(p), pr = p.monto ? Math.min(1, cob / p.monto) : 1;
+  const vencido = falta && p.vence && p.vence < hoyISO();
+  return `<button class="ppto" type="button" data-a="verPrestamo" data-id="${p.id}">
+    <div class="fila">${BURBUJA_PRESTAMO(!falta)}
+      <span class="nom">${esc(p.nombre)}</span><span class="cnt" style="color:var(--tinta);font-weight:600;font-size:15px">${falta ? pesos(falta) : 'Saldado'}</span></div>
+    <div class="pista"><span style="width:${pr * 100}%"></span></div>
+    <div class="estado">${falta ? `Te ha devuelto ${pesos(cob)} de ${pesos(p.monto)}` : `Te devolvió ${pesos(p.monto)}`}</div>
+    ${falta && p.vence ? `<div class="estado ${vencido ? 'pasado' : ''}">${vencido ? ic('alerta', 'p') + ' ' : ''}${textoVencePrestamo(p)}</div>` : ''}
+  </button>`;
+}
+function htmlMeDeben() {
+  const boton = `<button class="btn prim ancho" type="button" data-a="nuevoPrestamo">${ic('mas', 'p')} Nuevo préstamo</button>`;
+  if (!S.prestamos.length) {
+    return `<div class="tarjeta">${vacio('Nadie te debe plata', 'Anota lo que prestas y, cada vez que te devuelvan una parte, regístralo. Así no se te olvida quién te debe ni cuánto.', 'familia')}${boton}</div>`;
+  }
+  const activos = S.prestamos.filter(p => porCobrar(p) > 0).sort((a, b) => (a.vence || '9999').localeCompare(b.vence || '9999') || porCobrar(b) - porCobrar(a));
+  const saldados = S.prestamos.filter(p => porCobrar(p) <= 0).sort((a, b) => (b.creado || 0) - (a.creado || 0));
+  const total = activos.reduce((s, p) => s + porCobrar(p), 0);
+  const original = activos.reduce((s, p) => s + p.monto, 0), cobrado = activos.reduce((s, p) => s + cobradoDe(p), 0);
+  let h = `<section class="tarjeta saldo"><div class="etq">Te deben en total</div><div class="cifra">${pesos(total)}</div>
+    ${original ? `<div class="pista" style="margin:0 0 6px"><span style="width:${(cobrado / original) * 100}%"></span></div>
+      <div class="estado-deuda">Te han devuelto ${pesos(cobrado)} de ${pesos(original)}</div>`
+      : `<div class="estado-deuda">${ic('check', 'p')} Todos te pagaron.</div>`}
+  </section>
+  <div style="margin-bottom:14px">${boton}</div>`;
+  if (activos.length) h += `<section class="tarjeta"><h2>Por cobrar <span class="nota">${activos.length}</span></h2>${activos.map(filaPrestamo).join('')}</section>`;
+  if (saldados.length) h += `<section class="tarjeta"><h2>Saldados <span class="nota">${saldados.length}</span></h2>${saldados.map(filaPrestamo).join('')}</section>`;
+  return h;
+}
+function htmlPorCobrar() {
+  const hoy = hoyISO(), lim = sumarDias(hoy, 7);
+  const items = S.prestamos.filter(p => porCobrar(p) > 0 && p.vence && p.vence <= lim).sort((a, b) => a.vence.localeCompare(b.vence));
+  if (!items.length) return '';
+  return `<section class="tarjeta"><h2>Te deben devolver <button class="enlace" type="button" data-a="irDeben">Ver todo</button></h2>
+    ${items.slice(0, 3).map(p => `<button class="opcion" type="button" data-a="verPrestamo" data-id="${p.id}">${BURBUJA_PRESTAMO(false)}
+      <span class="txt"><div class="t1">${esc(p.nombre)}</div><div class="t2 ${p.vence < hoy ? 'vencido' : ''}">${textoVencePrestamo(p)}</div></span>
+      <span class="monto">${pesos(porCobrar(p))}</span></button>`).join('')}</section>`;
+}
+function abrirPrestamo(id) {
+  const p = S.prestamos.find(x => x.id === id);
+  if (!p) { cerrarHoja(); return; }
+  const cob = cobradoDe(p), falta = porCobrar(p), pr = p.monto ? Math.min(1, cob / p.monto) : 1;
+  const cobros = (p.cobros || []).slice().sort((a, b) => b.fecha.localeCompare(a.fecha) || (b.creado || 0) - (a.creado || 0));
+  const vencido = falta && p.vence && p.vence < hoyISO();
+  abrirHoja(`<div class="agarre"></div>
+    <div class="hoja-cab"><h2>${esc(p.nombre)}</h2>
+      <button class="btn-icono" type="button" data-a="cerrar" aria-label="Cerrar">${ic('cerrar')}</button></div>
+    <div class="hoja-cuerpo">
+      <div class="saldo">
+        <div class="etq">${falta ? 'Falta que te devuelva' : 'Préstamo saldado'}</div>
+        <div class="cifra" style="margin-bottom:8px">${pesos(falta)}</div>
+        <div class="pista" style="margin:0 0 6px"><span style="width:${pr * 100}%"></span></div>
+        <div class="estado-deuda">Te ha devuelto ${pesos(cob)} de ${pesos(p.monto)} · prestado el ${fechaCorta(p.fecha)}</div>
+        ${falta && p.vence ? `<p class="estado-deuda ${vencido ? 'vencido' : ''}" style="margin:6px 0 0">${vencido ? ic('alerta', 'p') + ' ' : ''}${textoVencePrestamo(p)}</p>` : ''}
+        ${p.nota ? `<p class="texto-ayuda" style="margin:8px 0 0">${esc(p.nota)}</p>` : ''}
+      </div>
+      ${falta ? `<button class="btn prim ancho" type="button" data-a="nuevoCobro" data-id="${p.id}">${ic('ingreso', 'p')} Registrar lo que te devolvió</button>` : ''}
+      <div class="campo"><span>Devoluciones</span>
+        ${cobros.length ? `<ul class="lista">${cobros.map(c => `<li><button class="mov" type="button" data-a="editarCobro" data-id="${p.id}" data-ap="${c.id}">
+          <span class="burbuja" style="background:#e8f5ea;color:var(--texto-ingreso)">${ic('check')}</span>
+          <span class="txt"><div class="t1">${pesos(c.monto)}</div><div class="t2">${esc([fechaCorta(c.fecha), c.nota].filter(Boolean).join(' · '))}</div></span>${ic('der')}</button></li>`).join('')}</ul>`
+          : '<p class="texto-ayuda" style="margin:0">Aún no te ha devuelto nada.</p>'}
+      </div>
+      <div class="acciones">
+        <button class="btn sec" type="button" data-a="editarPrestamo" data-id="${p.id}">${ic('lapiz', 'p')} Editar</button>
+        <button class="btn peligro" type="button" data-a="eliminarPrestamo" data-id="${p.id}">${ic('basura', 'p')} Eliminar</button>
+      </div>
+    </div>`);
+}
+let FP = null;
+function abrirFormPrestamo(p) {
+  FP = p ? { ...p } : { id: null, nombre: '', monto: 0, fecha: hoyISO(), vence: '', nota: '', cobros: [] };
+  abrirHoja(`<div class="agarre"></div>
+    <div class="hoja-cab"><h2>${FP.id ? 'Editar préstamo' : 'Nuevo préstamo'}</h2>
+      <button class="btn-icono" type="button" data-a="${FP.id ? 'verPrestamo' : 'cerrar'}" data-id="${FP.id || ''}" aria-label="Cerrar">${ic('cerrar')}</button></div>
+    <div class="hoja-cuerpo">
+      <label class="campo"><span>¿A quién le prestaste?</span><input id="p-nombre" class="entrada" type="text" maxlength="50" placeholder="Ej.: Juan, mi hermana" value="${esc(FP.nombre)}"></label>
+      <label class="campo"><span>¿Cuánto le prestaste?</span><input id="p-monto" class="entrada monto" type="text" inputmode="numeric" autocomplete="off" placeholder="$0" data-in="monto" value="${FP.monto ? '$' + miles(FP.monto) : ''}"></label>
+      ${FP.id ? '' : `<label class="campo"><span>¿Ya te devolvió una parte? (opcional)</span><input id="p-devuelto" class="entrada" type="text" inputmode="numeric" autocomplete="off" placeholder="$0" data-in="monto"></label>`}
+      <div class="dos">
+        <label class="campo"><span>Fecha del préstamo</span><input id="p-fecha" class="entrada" type="date" value="${FP.fecha}"></label>
+        <label class="campo"><span>¿Cuándo te paga?</span><input id="p-vence" class="entrada" type="date" value="${FP.vence || ''}"></label>
+      </div>
+      <label class="campo"><span>Nota (opcional)</span><input id="p-nota" class="entrada" type="text" maxlength="120" placeholder="Ej.: para el arreglo de la moto" value="${esc(FP.nota)}"></label>
+      <p class="texto-ayuda" style="margin:0">La fecha de pago es opcional. Prestar plata y recibirla de vuelta no cuenta como gasto ni como ingreso.</p>
+      <div class="error" id="f-error"></div>
+      <button class="btn prim ancho" type="button" data-a="guardarPrestamo">${ic('check', 'p')} Guardar</button>
+    </div>`);
+  if (!FP.id) $('#p-nombre').focus();
+}
+async function guardarPrestamo() {
+  const err = $('#f-error');
+  const nombre = $('#p-nombre').value.trim();
+  const monto = Number($('#p-monto').value.replace(/\D/g, '')) || 0;
+  const devuelto = $('#p-devuelto') ? Number($('#p-devuelto').value.replace(/\D/g, '')) || 0 : 0;
+  const fecha = $('#p-fecha').value || hoyISO();
+  const vence = $('#p-vence').value || '';
+  const nota = $('#p-nota').value.trim();
+  if (!nombre) { err.textContent = 'Escribe a quién le prestaste.'; return; }
+  if (!monto) { err.textContent = 'Escribe cuánto le prestaste.'; return; }
+  const cobrado = FP.id ? cobradoDe(FP) : devuelto;
+  if (cobrado > monto) { err.textContent = `El monto no puede ser menor a lo que ya te devolvió (${pesos(cobrado)}).`; return; }
+  const p = { id: FP.id || nuevoId(), nombre, monto, fecha, vence, nota, creado: FP.creado || Date.now(), cobros: FP.cobros || [] };
+  if (!FP.id && devuelto) p.cobros = [{ id: nuevoId(), monto: devuelto, fecha, nota: 'Devuelto antes de registrarlo', creado: Date.now(), inicial: true }];
+  const i = S.prestamos.findIndex(x => x.id === p.id);
+  if (i >= 0) S.prestamos[i] = p; else S.prestamos.push(p);
+  await guardarPrestamos();
+  render();
+  if (FP.id) { abrirPrestamo(p.id); aviso('Préstamo actualizado'); } else { cerrarHoja(); aviso('Préstamo agregado'); }
+}
+async function eliminarPrestamo(id) {
+  const p = S.prestamos.find(x => x.id === id);
+  const ok = await confirmar({ titulo: `¿Eliminar el préstamo a «${esc(p.nombre)}»?`, texto: 'Se borrará con sus devoluciones. No se puede deshacer.', boton: 'Eliminar', peligro: true });
+  if (!ok) { abrirPrestamo(id); return; }
+  S.prestamos = S.prestamos.filter(x => x.id !== id);
+  await guardarPrestamos();
+  render();
+  aviso('Préstamo eliminado');
+}
+let FCo = null;
+function abrirFormCobro(prestamoId, cobroId) {
+  const p = S.prestamos.find(x => x.id === prestamoId);
+  if (!p) return;
+  const c = cobroId ? (p.cobros || []).find(x => x.id === cobroId) : null;
+  FCo = c ? { ...c, prestamoId } : { id: null, prestamoId, monto: 0, fecha: hoyISO(), nota: '' };
+  const tope = porCobrar(p) + (c ? c.monto : 0);
+  abrirHoja(`<div class="agarre"></div>
+    <div class="hoja-cab"><h2>${c ? 'Editar devolución' : 'Te devolvió'}</h2>
+      <button class="btn-icono" type="button" data-a="verPrestamo" data-id="${p.id}" aria-label="Volver">${ic('cerrar')}</button></div>
+    <div class="hoja-cuerpo">
+      <p class="texto-ayuda" style="margin:0">«${esc(p.nombre)}» · ${c ? 'máximo' : 'te debe'} ${pesos(tope)}</p>
+      <input id="co-monto" class="entrada monto" type="text" inputmode="numeric" autocomplete="off" placeholder="$0" aria-label="Monto devuelto" data-in="monto" value="${FCo.monto ? '$' + miles(FCo.monto) : ''}">
+      <div class="chips" style="margin:-6px 0 0"><button class="chip" type="button" data-a="cobroTodo" data-v="${tope}">Todo (${pesos(tope)})</button></div>
+      <label class="campo"><span>Fecha</span><input id="co-fecha" class="entrada" type="date" value="${FCo.fecha}"></label>
+      <label class="campo"><span>Nota (opcional)</span><input id="co-nota" class="entrada" type="text" maxlength="80" placeholder="Ej.: por Nequi" value="${esc(FCo.nota)}"></label>
+      <div class="error" id="f-error"></div>
+      <div class="acciones">
+        ${c ? `<button class="btn peligro" type="button" data-a="eliminarCobro">${ic('basura', 'p')} Eliminar</button>` : ''}
+        <button class="btn prim" type="button" data-a="guardarCobro">${ic('check', 'p')} Guardar</button>
+      </div>
+    </div>`);
+  if (!c) $('#co-monto').focus();
+}
+async function guardarCobro() {
+  const err = $('#f-error');
+  const p = S.prestamos.find(x => x.id === FCo.prestamoId);
+  const viejo = FCo.id ? (p.cobros || []).find(x => x.id === FCo.id) : null;
+  const tope = porCobrar(p) + (viejo ? viejo.monto : 0);
+  const monto = Number($('#co-monto').value.replace(/\D/g, '')) || 0;
+  if (!monto) { err.textContent = 'Escribe cuánto te devolvió.'; return; }
+  if (monto > tope) { err.textContent = `Es más de lo que te debe (${pesos(tope)}).`; return; }
+  const c = { id: FCo.id || nuevoId(), monto, fecha: $('#co-fecha').value || hoyISO(), nota: $('#co-nota').value.trim(), creado: FCo.creado || Date.now(), ...(FCo.inicial ? { inicial: true } : {}) };
+  const p2 = { ...p, cobros: FCo.id ? p.cobros.map(x => (x.id === c.id ? c : x)) : [...(p.cobros || []), c] };
+  S.prestamos = S.prestamos.map(x => (x.id === p2.id ? p2 : x));
+  await guardarPrestamos();
+  render();
+  abrirPrestamo(p2.id);
+  aviso(porCobrar(p2) <= 0 ? 'Te pagó todo' : 'Devolución guardada');
+}
+async function eliminarCobro() {
+  const p = S.prestamos.find(x => x.id === FCo.prestamoId);
+  const c = p.cobros.find(x => x.id === FCo.id);
+  const ok = await confirmar({ titulo: '¿Eliminar esta devolución?', texto: `${pesos(c.monto)} del ${fechaCorta(c.fecha)}. No se puede deshacer.`, boton: 'Eliminar', peligro: true });
+  if (!ok) { abrirFormCobro(p.id, c.id); return; }
+  const p2 = { ...p, cobros: p.cobros.filter(x => x.id !== c.id) };
+  S.prestamos = S.prestamos.map(x => (x.id === p2.id ? p2 : x));
+  await guardarPrestamos();
+  render();
+  abrirPrestamo(p2.id);
+  aviso('Eliminado');
 }
 
 /* ================= Vista: Ajustes ================= */
@@ -1302,7 +1874,7 @@ function vAjustes() {
     <button class="opcion peligro" type="button" data-a="borrarTodo"><span class="burbuja" style="background:var(--peligro-suave);color:#b42324">${ic('basura')}</span>
       <span class="txt"><div class="t1">Borrar todos los datos</div><div class="t2">Elimina movimientos, compromisos y categorías de este teléfono</div></span></button>
   </section>
-  <p class="texto-ayuda" style="text-align:center">Mis gastos · versión 1.0</p>`;
+  <p class="texto-ayuda" style="text-align:center">Mis gastos · versión ${VERSION_APP}</p>`;
   return h;
 }
 
@@ -1367,7 +1939,7 @@ function abrirFormMov(m) {
 function pintarFormMov() {
   const cats = catsDe(F.tipo);
   const html = `<div class="agarre"></div>
-    <div class="hoja-cab"><h2>${F.id ? 'Editar movimiento' : F.fijoId ? 'Registrar pago' : F.tipo === 'gasto' ? 'Nuevo gasto' : 'Nuevo ingreso'}</h2>
+    <div class="hoja-cab"><h2>${F.id ? 'Editar movimiento' : F.fijoId ? (F.tipo === 'ingreso' ? 'Registrar ingreso' : 'Registrar pago') : F.tipo === 'gasto' ? 'Nuevo gasto' : 'Nuevo ingreso'}</h2>
       <button class="btn-icono" type="button" data-a="cerrar" aria-label="Cerrar">${ic('cerrar')}</button></div>
     <div class="hoja-cuerpo">
       <div class="segmento">
@@ -1379,6 +1951,7 @@ function pintarFormMov() {
         <div class="rejilla-cat">${cats.map(c => `<button type="button" class="opc-cat ${F.categoriaId === c.id ? 'on' : ''}" data-a="fCat" data-id="${c.id}">${burbuja(c)}<span>${esc(c.nombre)}</span></button>`).join('')}</div>
       </div>
       ${F.fijoId && S.fijos.some(x => x.id === F.fijoId) ? `<p class="texto-ayuda" style="margin:0">${ic('calendario', 'p')} Pago del gasto fijo «${esc(S.fijos.find(x => x.id === F.fijoId).nombre)}». Si este mes el valor cambió, corrígelo antes de guardar.</p>` : ''}
+      ${F.fijoId && S.ingFijos.some(x => x.id === F.fijoId) ? `<p class="texto-ayuda" style="margin:0">${ic('calendario', 'p')} Pago de tu ingreso fijo «${esc(S.ingFijos.find(x => x.id === F.fijoId).nombre)}». Si esta vez llegó otro valor, corrígelo antes de guardar.</p>` : ''}
       ${F.deudaId && S.deudas.some(d => d.id === F.deudaId) ? `<p class="texto-ayuda" style="margin:0">${ic('recibo', 'p')} Es un aporte a «${esc(S.deudas.find(d => d.id === F.deudaId).nombre)}». Si cambias el monto o la fecha, el aporte también cambia.</p>` : ''}
       <label class="campo"><span>Fecha</span><input id="f-fecha" class="entrada" type="date" value="${F.fecha}" max="2100-12-31"></label>
       <label class="campo"><span>Nota (opcional)</span><input id="f-nota" class="entrada" type="text" maxlength="120" placeholder="${F.tipo === 'gasto' ? 'Ej.: almuerzo con amigos' : 'Ej.: pago de la quincena'}" value="${esc(F.nota)}" enterkeyhint="done"></label>
@@ -1540,7 +2113,10 @@ async function entregarArchivo(nombre, contenido, mime) {
   return true;
 }
 async function guardarCopia() {
-  const datos = { app: 'mis-gastos', version: 3, fecha: new Date().toISOString(), categorias: S.cats, movimientos: S.movs, deudas: S.deudas, fijos: S.fijos, metas: S.metas, presupuestoGeneral: S.aj.presupuestoGeneral || 0 };
+  const datos = {
+    app: 'mis-gastos', version: 4, fecha: new Date().toISOString(), categorias: S.cats, movimientos: S.movs, deudas: S.deudas, fijos: S.fijos, metas: S.metas,
+    presupuestoGeneral: S.aj.presupuestoGeneral || 0, ingresosFijos: S.ingFijos, prestamos: S.prestamos,
+  };
   const ok = await entregarArchivo(`mis-gastos-copia-${hoyISO()}.json`, JSON.stringify(datos), 'application/json');
   if (ok) { await guardarAjuste('ultimaCopia', Date.now()); render(); aviso('Copia lista'); }
 }
@@ -1578,10 +2154,27 @@ function limpiarCopia(d) {
     ...(typeof m.fijoId === 'string' && m.fijoId ? { fijoId: m.fijoId } : {}),
   }));
   const fechaOk = f => /^\d{4}-\d{2}-\d{2}$/.test(f);
+  const entero = (v, min, max) => Math.min(max, Math.max(min, Math.round(Number(v) || 0)));
+  const meses = v => (Array.isArray(v) ? v : []).filter(o => /^\d{4}-\d{2}$/.test(o));
   const deudas = (Array.isArray(d.deudas) ? d.deudas : []).filter(x => x && typeof x.id === 'string' && typeof x.nombre === 'string' && Number(x.monto) > 0).map(x => ({
     id: x.id, nombre: x.nombre.slice(0, 50), monto: Math.round(Number(x.monto)), fecha: fechaOk(x.fecha) ? x.fecha : hoyISO(), nota: String(x.nota || '').slice(0, 120), creado: Number(x.creado) || 0,
     aportes: (Array.isArray(x.aportes) ? x.aportes : []).filter(a => a && typeof a.id === 'string' && Number(a.monto) > 0 && fechaOk(a.fecha)).map(a => ({
       id: a.id, monto: Math.round(Number(a.monto)), fecha: a.fecha, nota: String(a.nota || '').slice(0, 80), creado: Number(a.creado) || 0, movId: typeof a.movId === 'string' ? a.movId : '', ...(a.inicial === true ? { inicial: true } : {}),
+    })),
+    cuota: entero(x.cuota, 0, 1e12), diaPago: entero(x.diaPago, 0, 31), omitidos: meses(x.omitidos),
+  }));
+  const ingresosFijos = (Array.isArray(d.ingresosFijos) ? d.ingresosFijos : []).filter(x => x && typeof x.id === 'string' && typeof x.nombre === 'string' && Number(x.monto) > 0).map(x => {
+    const dias = [...new Set((Array.isArray(x.dias) ? x.dias : []).map(n => entero(n, 1, 31)))].sort((a, b) => a - b).slice(0, 2);
+    return {
+      id: x.id, nombre: x.nombre.slice(0, 40), monto: Math.round(Number(x.monto)), dias: dias.length ? dias : [30], categoriaId: String(x.categoriaId || ''),
+      omitidos: (Array.isArray(x.omitidos) ? x.omitidos : []).filter(fechaOk), creado: Number(x.creado) || 0,
+    };
+  });
+  const prestamos = (Array.isArray(d.prestamos) ? d.prestamos : []).filter(x => x && typeof x.id === 'string' && typeof x.nombre === 'string' && Number(x.monto) > 0).map(x => ({
+    id: x.id, nombre: x.nombre.slice(0, 50), monto: Math.round(Number(x.monto)), fecha: fechaOk(x.fecha) ? x.fecha : hoyISO(), vence: fechaOk(x.vence) ? x.vence : '',
+    nota: String(x.nota || '').slice(0, 120), creado: Number(x.creado) || 0,
+    cobros: (Array.isArray(x.cobros) ? x.cobros : []).filter(a => a && typeof a.id === 'string' && Number(a.monto) > 0 && fechaOk(a.fecha)).map(a => ({
+      id: a.id, monto: Math.round(Number(a.monto)), fecha: a.fecha, nota: String(a.nota || '').slice(0, 80), creado: Number(a.creado) || 0, ...(a.inicial === true ? { inicial: true } : {}),
     })),
   }));
   const fijos = (Array.isArray(d.fijos) ? d.fijos : []).filter(x => x && typeof x.id === 'string' && typeof x.nombre === 'string' && Number(x.monto) > 0).map(x => ({
@@ -1593,9 +2186,11 @@ function limpiarCopia(d) {
     aportes: (Array.isArray(x.aportes) ? x.aportes : []).filter(a => a && typeof a.id === 'string' && Number(a.monto) > 0 && fechaOk(a.fecha)).map(a => ({
       id: a.id, tipo: a.tipo === 'retiro' ? 'retiro' : 'abono', monto: Math.round(Number(a.monto)), fecha: a.fecha, nota: String(a.nota || '').slice(0, 80), creado: Number(a.creado) || 0, ...(a.inicial === true ? { inicial: true } : {}),
     })),
+    ...(typeof x.emergencia === 'boolean' ? { emergencia: x.emergencia } : {}),
+    ...(Number(x.meses) > 0 ? { meses: entero(x.meses, 1, 24) } : {}),
   }));
   if (!cats.some(c => c.tipo === 'gasto') || !cats.some(c => c.tipo === 'ingreso')) return null;
-  return { cats, movs, deudas, fijos, metas, fecha: d.fecha, presupuestoGeneral: Math.max(0, Math.round(Number(d.presupuestoGeneral) || 0)) };
+  return { cats, movs, deudas, fijos, metas, ingresosFijos, prestamos, fecha: d.fecha, presupuestoGeneral: Math.max(0, Math.round(Number(d.presupuestoGeneral) || 0)) };
 }
 async function restaurarDesde(archivo) {
   let datos;
@@ -1614,16 +2209,19 @@ async function restaurarDesde(archivo) {
   if (!ok) return;
   await DB.reemplazarTodo(datos.cats, datos.movs, datos.deudas);
   S.cats = datos.cats; S.movs = datos.movs; S.deudas = datos.deudas; S.fijos = datos.fijos; S.metas = datos.metas;
+  S.ingFijos = datos.ingresosFijos; S.prestamos = datos.prestamos;
   await guardarAjuste('presupuestoGeneral', datos.presupuestoGeneral);
   await guardarFijos();
   await guardarMetas();
+  await guardarIngFijos();
+  await guardarPrestamos();
   ordenarMovs();
   render();
   aviso('Copia restaurada');
 }
 async function borrarTodo() {
   abrirHoja(`<div class="dialogo"><h2>¿Borrar todos los datos?</h2>
-    <p>Se eliminarán ${S.movs.length} movimientos, ${S.deudas.length} deudas, tus gastos fijos, tus metas y tus categorías de este teléfono. No se puede deshacer. Si quieres conservarlos, guarda antes una copia.</p>
+    <p>Se eliminarán ${S.movs.length} movimientos, ${S.deudas.length} deudas, tus gastos e ingresos fijos, tus metas, lo que te deben y tus categorías de este teléfono. No se puede deshacer. Si quieres conservarlos, guarda antes una copia.</p>
     <label class="campo" style="margin-bottom:18px"><span>Para confirmar escribe BORRAR</span><input id="d-borrar" class="entrada" type="text" autocomplete="off" autocapitalize="characters" data-in="confirmaBorrar"></label>
     <div class="acciones"><button class="btn sec" type="button" data-a="cerrar">Cancelar</button>
     <button id="d-borrar-si" class="btn peligro lleno" type="button" data-a="borrarSi" disabled>Borrar todo</button></div></div>`, true);
@@ -1632,10 +2230,12 @@ async function borrarSi() {
   cerrarHoja();
   const cats = categoriasIniciales();
   await DB.reemplazarTodo(cats, [], []);
-  S.cats = cats; S.movs = []; S.deudas = []; S.fijos = []; S.metas = [];
+  S.cats = cats; S.movs = []; S.deudas = []; S.fijos = []; S.metas = []; S.ingFijos = []; S.prestamos = [];
   await guardarAjuste('presupuestoGeneral', 0);
   await guardarFijos();
   await guardarMetas();
+  await guardarIngFijos();
+  await guardarPrestamos();
   render(true);
   aviso('Datos borrados');
 }
@@ -1722,6 +2322,48 @@ const ACC = {
   aporteTodo(el) { $('#a-monto').value = '$' + miles(Number(el.dataset.v)); $('#f-error').textContent = ''; },
   guardarAporte() { guardarAporte(); },
   eliminarAporte() { eliminarAporte(); },
+  pagarCuota(el) { const d = S.deudas.find(x => x.id === el.dataset.id); if (d) abrirFormAporte(d.id, null, cuotaPendiente(d, mesHoy()), $('#capa').hidden); },
+  marcarCuota(el) { marcarCuota(el.dataset.id, el.dataset.v === '1'); },
+  // Ingresos fijos
+  nuevoIngFijo() { abrirFormIngFijo(null); },
+  verIngFijo(el) { if (el.dataset.id) abrirIngFijo(el.dataset.id); else cerrarHoja(); },
+  editarIngFijo(el) { const f = S.ingFijos.find(x => x.id === el.dataset.id); if (f) abrirFormIngFijo(f); },
+  fiFrec(el) { leerFormIngFijo(); FI.dias = el.dataset.v === '2' ? (FI.dias.length > 1 ? FI.dias : [15, 30]) : [FI.dias[FI.dias.length - 1]]; pintarFormIngFijo(); },
+  fiCat(el) {
+    FI.categoriaId = el.dataset.id;
+    $('#hoja').querySelectorAll('.opc-cat').forEach(b => b.classList.toggle('on', b.dataset.id === FI.categoriaId));
+    $('#f-error').textContent = '';
+  },
+  guardarIngFijo() { guardarIngFijo(); },
+  eliminarIngFijo(el) { eliminarIngFijo(el.dataset.id); },
+  cobrarIngFijo(el) { abrirCobroIngFijo(el.dataset.id); },
+  marcarPago(el) { marcarPago(el.dataset.id, el.dataset.f, true); },
+  desmarcarPago(el) { marcarPago(el.dataset.id, el.dataset.f, false); },
+  ocultarInvitPago() { guardarAjuste('ocultarInvitPago', true).then(() => render()); },
+  verPago() { abrirDetallePago(); },
+  irIngresos() { cerrarHoja(); S.comp = 'fijos'; S.vista = 'compromisos'; render(true); },
+  // Fondo de emergencia
+  nuevoFondo() { abrirFormMeta(null, true); },
+  async actualizarFondo(el) {
+    S.metas = S.metas.map(m => (m.id === el.dataset.id ? { ...m, objetivo: Number(el.dataset.v) } : m));
+    await guardarMetas();
+    render();
+    abrirMeta(el.dataset.id);
+    aviso('Meta actualizada');
+  },
+  // Me deben
+  deudaVista(el) { S.deudaVista = el.dataset.v; render(); },
+  irDeben() { S.comp = 'deudas'; S.deudaVista = 'meDeben'; S.vista = 'compromisos'; render(true); },
+  nuevoPrestamo() { abrirFormPrestamo(null); },
+  verPrestamo(el) { if (el.dataset.id) abrirPrestamo(el.dataset.id); else cerrarHoja(); },
+  editarPrestamo(el) { const p = S.prestamos.find(x => x.id === el.dataset.id); if (p) abrirFormPrestamo(p); },
+  guardarPrestamo() { guardarPrestamo(); },
+  eliminarPrestamo(el) { eliminarPrestamo(el.dataset.id); },
+  nuevoCobro(el) { abrirFormCobro(el.dataset.id, null); },
+  editarCobro(el) { abrirFormCobro(el.dataset.id, el.dataset.ap); },
+  cobroTodo(el) { $('#co-monto').value = '$' + miles(Number(el.dataset.v)); $('#f-error').textContent = ''; },
+  guardarCobro() { guardarCobro(); },
+  eliminarCobro() { eliminarCobro(); },
   pgGuardar() {
     const v = Number($('#pg-monto').value.replace(/\D/g, '')) || 0;
     if (!v) { $('#f-error').textContent = 'Escribe el monto del presupuesto.'; return; }
@@ -1821,6 +2463,7 @@ document.addEventListener('input', e => {
 });
 document.addEventListener('change', e => {
   const t = e.target;
+  if (t.id === 'me-emerg' || t.id === 'me-meses') { cambioFormMeta(t); return; }
   if (!t.dataset.ch) return;
   S.f[t.dataset.ch] = t.value;
   render();
@@ -1844,6 +2487,8 @@ async function iniciar() {
     (await DB.todos('ajustes')).forEach(a => { S.aj[a.clave] = a.valor; });
     S.fijos = Array.isArray(S.aj.fijos) ? S.aj.fijos : [];
     S.metas = Array.isArray(S.aj.metas) ? S.aj.metas : [];
+    S.ingFijos = Array.isArray(S.aj.ingresosFijos) ? S.aj.ingresosFijos : [];
+    S.prestamos = Array.isArray(S.aj.prestamos) ? S.aj.prestamos : [];
     ordenarMovs();
     render();
   } catch (e) {
